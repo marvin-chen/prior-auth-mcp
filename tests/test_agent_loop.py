@@ -24,9 +24,10 @@ from agent.client import (
     PriorAuthAgent,
     resolve_model,
     verify_citations,
+    verify_tool_trace_consistency,
 )
-from agent.schemas import CriterionEvidence, DecisionStatus, PriorAuthDecision
-from agent.telemetry import estimate_cost_usd
+from agent.schemas import CriterionEvidence, DecisionStatus, MissingCriterion, PriorAuthDecision
+from agent.telemetry import ToolCallTrace, estimate_cost_usd
 from cli import run_cli
 
 
@@ -357,6 +358,200 @@ def test_verify_citations_unit_pass_and_downgrade() -> None:
     assert ok.verified is True
     assert ok.downgraded is False
     assert ok.decision.status is DecisionStatus.APPROVED
+
+
+def _make_approved_decision() -> PriorAuthDecision:
+    return PriorAuthDecision(
+        status=DecisionStatus.APPROVED,
+        requested_cpt_code="72148",
+        policy_id="LCD-L34220",
+        icd10_codes=["M54.16"],
+        met_criteria=[
+            CriterionEvidence(
+                criterion_id="LSPINE_CLINICAL_EXAM",
+                description="Exam",
+                verbatim_quote="Positive left straight-leg raise test at 35 degrees.",
+            )
+        ],
+        confidence=0.95,
+    )
+
+
+def _trace_step(
+    tool_name: str,
+    payload: dict[str, Any] | None,
+    *,
+    turn: int = 1,
+    arguments: dict[str, Any] | None = None,
+    is_error: bool = False,
+) -> ToolCallTrace:
+    return ToolCallTrace(
+        turn=turn,
+        tool_name=tool_name,
+        arguments=arguments or {},
+        result_summary=f"{tool_name} summary",
+        result_payload=payload,
+        is_error=is_error,
+        latency_ms=1.5,
+    )
+
+
+def test_verify_tool_trace_consistency_valid_approved_passes() -> None:
+    decision = _make_approved_decision()
+    trace = [
+        _trace_step(
+            "get_coverage_policy",
+            {"cpt_code": "72148", "found": True},
+            turn=1,
+            arguments={"cpt_code": "72148"},
+        ),
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": False},
+            turn=2,
+        ),
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": True},
+            turn=3,
+        ),
+    ]
+    res = verify_tool_trace_consistency(decision, trace)
+    assert res.consistent is True
+    assert res.downgraded is False
+    assert res.violations == []
+    assert res.decision.status is DecisionStatus.APPROVED
+
+
+def test_verify_tool_trace_consistency_blocks_missing_policy_call() -> None:
+    decision = _make_approved_decision()
+    trace = [
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": True},
+            turn=1,
+        )
+    ]
+    res = verify_tool_trace_consistency(decision, trace)
+    assert res.consistent is False
+    assert res.downgraded is True
+    assert res.decision.status is DecisionStatus.ESCALATE_TO_CLINICIAN
+    assert res.decision.confidence <= 0.3
+    assert any("get_coverage_policy was never called" in v for v in res.violations)
+    assert res.decision.escalation_reason is not None
+    assert "Tool trace consistency check failed" in res.decision.escalation_reason
+
+
+def test_verify_tool_trace_consistency_blocks_any_policy_not_found() -> None:
+    decision = _make_approved_decision()
+    trace = [
+        _trace_step(
+            "get_coverage_policy",
+            {"cpt_code": "99999", "found": False},
+            turn=1,
+            arguments={"cpt_code": "99999"},
+        ),
+        _trace_step(
+            "get_coverage_policy",
+            {"cpt_code": "72148", "found": True},
+            turn=2,
+            arguments={"cpt_code": "72148"},
+        ),
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": True},
+            turn=3,
+        ),
+    ]
+    res = verify_tool_trace_consistency(decision, trace)
+    assert res.consistent is False
+    assert res.downgraded is True
+    assert res.decision.status is DecisionStatus.ESCALATE_TO_CLINICIAN
+    assert any("found=False" in v for v in res.violations)
+
+
+def test_verify_tool_trace_consistency_blocks_missing_or_unmet_gap_check() -> None:
+    decision = _make_approved_decision()
+
+    no_gap_trace = [
+        _trace_step("get_coverage_policy", {"cpt_code": "72148", "found": True}, turn=1)
+    ]
+    res_missing = verify_tool_trace_consistency(decision, no_gap_trace)
+    assert res_missing.consistent is False
+    assert res_missing.decision.status is DecisionStatus.ESCALATE_TO_CLINICIAN
+    assert any("check_documentation_gap was never called" in v for v in res_missing.violations)
+
+    unmet_gap_trace = [
+        _trace_step("get_coverage_policy", {"cpt_code": "72148", "found": True}, turn=1),
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": True},
+            turn=2,
+        ),
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": False},
+            turn=3,
+        ),
+    ]
+    res_unmet = verify_tool_trace_consistency(decision, unmet_gap_trace)
+    assert res_unmet.consistent is False
+    assert res_unmet.decision.status is DecisionStatus.ESCALATE_TO_CLINICIAN
+    assert any("all_mandatory_met=False" in v for v in res_unmet.violations)
+
+
+def test_verify_tool_trace_consistency_blocks_when_escalation_tool_called() -> None:
+    decision = _make_approved_decision()
+    trace = [
+        _trace_step("get_coverage_policy", {"cpt_code": "72148", "found": True}, turn=1),
+        _trace_step(
+            "escalate_to_clinician",
+            {"escalation_id": "ESC-1234567890AB", "status": "ESCALATE_TO_CLINICIAN"},
+            turn=2,
+        ),
+        _trace_step(
+            "check_documentation_gap",
+            {"policy_id": "LCD-L34220", "all_mandatory_met": True},
+            turn=3,
+        ),
+    ]
+    res = verify_tool_trace_consistency(decision, trace)
+    assert res.consistent is False
+    assert res.downgraded is True
+    assert res.decision.status is DecisionStatus.ESCALATE_TO_CLINICIAN
+    assert any("escalate_to_clinician was invoked" in v for v in res.violations)
+
+
+def test_verify_tool_trace_consistency_passes_through_non_approved_decisions() -> None:
+    missing_decision = PriorAuthDecision(
+        status=DecisionStatus.MISSING_DOCUMENTATION,
+        requested_cpt_code="72148",
+        policy_id="LCD-L34220",
+        missing_criteria=[
+            MissingCriterion(
+                criterion_id="LSPINE_CONSERVATIVE_TX",
+                description=">= 6 weeks conservative therapy.",
+                required_documentation="Duration and modalities.",
+            )
+        ],
+        confidence=0.9,
+    )
+    res_missing = verify_tool_trace_consistency(missing_decision, [])
+    assert res_missing.consistent is True
+    assert res_missing.downgraded is False
+    assert res_missing.decision.status is DecisionStatus.MISSING_DOCUMENTATION
+
+    oos_decision = PriorAuthDecision(
+        status=DecisionStatus.OUT_OF_SCOPE,
+        requested_cpt_code="99213",
+        policy_id=None,
+        refusal_reason="No policy configured.",
+        confidence=0.99,
+    )
+    res_oos = verify_tool_trace_consistency(oos_decision, [])
+    assert res_oos.consistent is True
+    assert res_oos.downgraded is False
+    assert res_oos.decision.status is DecisionStatus.OUT_OF_SCOPE
 
 
 async def test_agent_enforces_max_turns_safety_limit(

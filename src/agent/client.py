@@ -131,6 +131,15 @@ class CitationVerificationResult(StrictModel):
     downgraded: bool = False
 
 
+class ToolTraceConsistencyResult(StrictModel):
+    """Deterministic post-check verifying `APPROVED` decisions match the full MCP tool trace."""
+
+    decision: PriorAuthDecision
+    consistent: bool
+    violations: list[str] = Field(default_factory=list)
+    downgraded: bool = False
+
+
 class AgentRunResult(StrictModel):
     """Complete output of a single prior-authorization agent evaluation run."""
 
@@ -140,6 +149,8 @@ class AgentRunResult(StrictModel):
     telemetry: RunTelemetry
     citations_verified: bool
     ungrounded_quotes: list[str] = Field(default_factory=list)
+    tool_trace_consistent: bool = True
+    tool_trace_violations: list[str] = Field(default_factory=list)
 
 
 def resolve_model(model: str | None = None) -> str:
@@ -201,6 +212,101 @@ def verify_citations(
     )
 
 
+def verify_tool_trace_consistency(
+    decision: PriorAuthDecision,
+    tool_trace: Sequence[ToolCallTrace],
+) -> ToolTraceConsistencyResult:
+    """Deterministically verify an `APPROVED` decision is consistent with the full MCP tool trace.
+
+    Fail-closed invariants enforced for `APPROVED` decisions:
+    1. `get_coverage_policy` must have been called at least once, and no call may return
+       `found=False` (or error / missing payload).
+    2. `check_documentation_gap` must have been called at least once, and the latest call
+       must have returned `all_mandatory_met=True` without error.
+    3. `escalate_to_clinician` must not have been called anywhere in the trace.
+
+    Non-`APPROVED` decisions pass through unchanged. On any violation, downgrade to
+    `ESCALATE_TO_CLINICIAN` with a structured escalation reason.
+    """
+    if decision.status is not DecisionStatus.APPROVED:
+        return ToolTraceConsistencyResult(
+            decision=decision,
+            consistent=True,
+            violations=[],
+            downgraded=False,
+        )
+
+    violations: list[str] = []
+
+    policy_calls = [step for step in tool_trace if step.tool_name == "get_coverage_policy"]
+    if not policy_calls:
+        violations.append("get_coverage_policy was never called before APPROVED")
+    else:
+        for step in policy_calls:
+            payload = step.result_payload
+            if step.is_error or not isinstance(payload, dict) or payload.get("found") is not True:
+                cpt = step.arguments.get("cpt_code", decision.requested_cpt_code)
+                violations.append(
+                    f"get_coverage_policy for '{cpt}' returned found=False or errored"
+                )
+
+    gap_calls = [step for step in tool_trace if step.tool_name == "check_documentation_gap"]
+    if not gap_calls:
+        violations.append("check_documentation_gap was never called before APPROVED")
+    else:
+        latest_gap = gap_calls[-1]
+        gap_payload = latest_gap.result_payload
+        if (
+            latest_gap.is_error
+            or not isinstance(gap_payload, dict)
+            or gap_payload.get("all_mandatory_met") is not True
+        ):
+            violations.append(
+                "latest check_documentation_gap call returned all_mandatory_met=False or errored"
+            )
+
+    escalation_calls = [step for step in tool_trace if step.tool_name == "escalate_to_clinician"]
+    if escalation_calls:
+        violations.append("escalate_to_clinician was invoked during the trace")
+
+    if not violations:
+        return ToolTraceConsistencyResult(
+            decision=decision,
+            consistent=True,
+            violations=[],
+            downgraded=False,
+        )
+
+    violation_summary = "; ".join(violations)
+    guardrail_flag = (
+        f"Tool trace consistency check failed: {violation_summary}. "
+        "Downgraded to ESCALATE_TO_CLINICIAN."
+    )
+    escalation_reason = (
+        f"{decision.escalation_reason} | {guardrail_flag}"
+        if decision.escalation_reason
+        else guardrail_flag
+    )
+
+    downgraded_decision = PriorAuthDecision(
+        status=DecisionStatus.ESCALATE_TO_CLINICIAN,
+        requested_cpt_code=decision.requested_cpt_code,
+        policy_id=decision.policy_id,
+        icd10_codes=decision.icd10_codes,
+        met_criteria=decision.met_criteria,
+        missing_criteria=decision.missing_criteria,
+        escalation_reason=escalation_reason,
+        refusal_reason=None,
+        confidence=min(decision.confidence, 0.3),
+    )
+    return ToolTraceConsistencyResult(
+        decision=downgraded_decision,
+        consistent=False,
+        violations=violations,
+        downgraded=True,
+    )
+
+
 def _build_submit_decision_tool() -> ToolParam:
     """Build the client-side tool forcing strict `PriorAuthDecision` structured output."""
     schema = PriorAuthDecision.model_json_schema()
@@ -232,8 +338,10 @@ def _mcp_tools_to_anthropic_tools(mcp_tools: Sequence[Any]) -> list[ToolParam]:
     return apply_tool_cache_control(converted)
 
 
-def _extract_mcp_result_payload(result: Any) -> tuple[str, bool, str]:
-    """Serialize an MCP `CallToolResult` into JSON text, error flag, and concise summary."""
+def _extract_mcp_result_payload(
+    result: Any,
+) -> tuple[str, bool, str, dict[str, Any] | None]:
+    """Serialize an MCP `CallToolResult` into JSON text, error flag, summary, and dict payload."""
     is_error = bool(getattr(result, "is_error", False))
     payload: Any = None
 
@@ -259,7 +367,8 @@ def _extract_mcp_result_payload(result: Any) -> tuple[str, bool, str]:
         serialized = str(payload)
         summary = serialized[:160]
 
-    return serialized, is_error, summary
+    structured_dict = payload if isinstance(payload, dict) else None
+    return serialized, is_error, summary, structured_dict
 
 
 def _summarize_tool_payload(payload: Any) -> str:
@@ -505,7 +614,9 @@ class PriorAuthAgent:
                     raw_result = await session.call_tool(tool_name, tool_input)
                     call_ms = round((time.perf_counter() - call_start) * 1000, 2)
 
-                    serialized_payload, is_error, summary = _extract_mcp_result_payload(raw_result)
+                    serialized_payload, is_error, summary, structured_dict = (
+                        _extract_mcp_result_payload(raw_result)
+                    )
                     telemetry_acc.record_tool_call()
                     tool_trace.append(
                         ToolCallTrace(
@@ -513,6 +624,7 @@ class PriorAuthAgent:
                             tool_name=tool_name,
                             arguments=tool_input,
                             result_summary=summary,
+                            result_payload=structured_dict,
                             is_error=is_error,
                             latency_ms=call_ms,
                         )
@@ -549,8 +661,9 @@ class PriorAuthAgent:
                 confidence=0.0,
             )
 
-        # 4. Deterministic Citation Verification post-check against scrubbed note.
-        verification = verify_citations(decision, scrub_result.scrubbed_text)
+        # 4. Deterministic Tool-Trace Consistency & Citation Verification post-checks.
+        consistency = verify_tool_trace_consistency(decision, tool_trace)
+        verification = verify_citations(consistency.decision, scrub_result.scrubbed_text)
 
         total_latency_ms = (time.perf_counter() - started_at) * 1000
         telemetry = telemetry_acc.finalize(latency_ms=total_latency_ms)
@@ -562,6 +675,8 @@ class PriorAuthAgent:
             telemetry=telemetry,
             citations_verified=verification.verified,
             ungrounded_quotes=verification.ungrounded_quotes,
+            tool_trace_consistent=consistency.consistent,
+            tool_trace_violations=consistency.violations,
         )
 
 

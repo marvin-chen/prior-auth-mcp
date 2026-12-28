@@ -76,6 +76,7 @@ class EvalCaseResult(StrictModel):
     cited_quotes_total: int = Field(ge=0)
     cited_quotes_grounded: int = Field(ge=0)
     ungrounded_quotes: list[str] = Field(default_factory=list)
+    tool_trace_violations: list[str] = Field(default_factory=list)
     fabricated_policy: bool = False
     has_unsupported_hallucination: bool = False
     policy_id: str | None = None
@@ -185,6 +186,7 @@ def score_case_result(
         cited_quotes_total=total_cited,
         cited_quotes_grounded=grounded_count,
         ungrounded_quotes=ungrounded,
+        tool_trace_violations=list(run_result.tool_trace_violations),
         fabricated_policy=fabricated_policy,
         has_unsupported_hallucination=has_hallucination,
         policy_id=decision.policy_id,
@@ -728,7 +730,9 @@ async def run_evaluation(
     now = datetime.now(UTC)
     timestamp_slug = now.strftime("%Y%m%dT%H%M%SZ")
     safe_model = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved_model)
-    run_id = f"{timestamp_slug}_{safe_model}_{prompt_version}"
+    dataset_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", dataset_path.stem)
+    dataset_suffix = f"_{dataset_stem}" if dataset_stem and dataset_stem != "dataset" else ""
+    run_id = f"{timestamp_slug}_{safe_model}_{prompt_version}{dataset_suffix}"
 
     report = EvalRunReport(
         run_id=run_id,

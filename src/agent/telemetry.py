@@ -125,6 +125,7 @@ class ToolCallTrace(StrictModel):
     tool_name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict)
     result_summary: str
+    result_payload: dict[str, Any] | None = None
     is_error: bool = False
     latency_ms: float = Field(ge=0.0)
 

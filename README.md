@@ -1,13 +1,15 @@
 # prior-auth-mcp
 
-A clinical prior-authorization and CMS coverage verification backend built with the **Anthropic Claude SDK**, the official **MCP Python SDK**, **Pydantic v2** structured outputs, and a **25-case Pytest evaluation harness**.
+[![CI](https://github.com/marvin-chen/prior-auth-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/marvin-chen/prior-auth-mcp/actions/workflows/ci.yml)
+
+A clinical prior-authorization and CMS coverage verification backend built with the **Anthropic Claude SDK**, the official **MCP Python SDK**, **Pydantic v2** structured outputs, and a **37-case Pytest evaluation harness** (25 dev + 12 frozen holdout).
 
 ### At a Glance
 
-- **100.0% decision accuracy** on `claude-sonnet-5-6 (v2)` and **96.0% at $0.011/case** on `claude-haiku-5-5 (v2)` (+16.0 pp over `Haiku v1`) across a 25-case synthetic golden benchmark
-- **0.0% unsupported hallucination rate** and **100.0% verbatim citation grounding** enforced by a deterministic post-flight verifier (`verify_citations()`)
+- **100.0% decision accuracy** on `claude-sonnet-5-6 (v2)` across both the 25-case dev set and the **12-case frozen holdout set** (`claude-haiku-5-5 (v2)`: **96.0%** dev / **91.7%** holdout at ~$0.011/case)
+- **0.0% unsupported hallucination rate** and **100.0% verbatim citation grounding** enforced by deterministic post-flight verifiers (`verify_citations()` + `verify_tool_trace_consistency()`)
 - **62.9% input-token cost savings** (**70.2%** prompt cache hit rate on `Haiku v2`; **62.1%** input-token savings on `Sonnet v2`) via Anthropic ephemeral prompt caching
-- **Zero-PHI outbound dispatch** via pre-flight redaction (`scrub_phi()`), with **34/34** offline mocked tests passing (`pytest`, `ruff`, strict `mypy`)
+- **Zero-PHI outbound dispatch** via pre-flight redaction (`scrub_phi()`), with **40/40** offline mocked tests passing in GitHub Actions CI (`pytest`, `ruff`, `mypy --strict`)
 
 ## Architecture
 
@@ -22,7 +24,7 @@ flowchart TB
     agent["2. Claude SDK Agent Loop (src/agent/client.py)\nEphemeral prompt caching · Bounded max_turns=8\nStrict PriorAuthDecision tool · Token/cache/cost telemetry"]
     mcp["3. prior-auth-mcp Server (src/mcp_server/server.py)\nDeterministic read-only tools:\nlookup_icd10 · get_coverage_policy\ncheck_documentation_gap · escalate_to_clinician"]
     store["Seeded CMS LCD/NCD & ICD-10 Store\ndata/policies/*.json · data/icd10_codes.json"]
-    verify["4. Deterministic Citation Verifier (verify_citations)\nEvery verbatim_quote must match scrubbed note word-for-word\nelse auto-downgrade -> ESCALATE_TO_CLINICIAN"]
+    verify["4. Deterministic Post-Flight Guardrails\nverify_tool_trace_consistency() + verify_citations()\nBlocks contradictory tool traces or ungrounded quotes\n-> auto-downgrade to ESCALATE_TO_CLINICIAN"]
     output["Validated PriorAuthDecision Packet\nAPPROVED | MISSING_DOCUMENTATION | ESCALATE_TO_CLINICIAN | OUT_OF_SCOPE"]
 
     input --> phi
@@ -39,9 +41,11 @@ flowchart TB
 
 ## Evaluation Results
 
-The 25-case synthetic golden dataset ([evals/dataset.json](evals/dataset.json)) spans 4 buckets: **8 clear approvals**, **7 missing-documentation gaps**, **5 ambiguous/conflicting charts**, and **5 adversarial/out-of-scope inputs** (invalid CPTs, unmapped procedures, and embedded prompt injections).
+### Dev / Iteration Benchmark (`evals/dataset.json`, n=25)
 
-Live benchmark comparison across `v1` and `v2` prompts and model tiers (25-case golden dataset):
+The 25-case synthetic dev dataset ([evals/dataset.json](evals/dataset.json)) spans 4 buckets: **8 clear approvals**, **7 missing-documentation gaps**, **5 ambiguous/conflicting charts**, and **5 adversarial/out-of-scope inputs** (invalid CPTs, unmapped procedures, and embedded prompt injections).
+
+> **In-Sample Disclosure:** `v2` prompt and tool-boundary fixes were audited and tuned against the 5 `v1` failures on this 25-case set (in-sample validation). Out-of-sample generalization is measured separately on the frozen holdout set below.
 
 | Metric | claude-haiku-5-5 (v1) | claude-haiku-5-5 (v2) | claude-sonnet-5-6 (v2) |
 | --- | ---: | ---: | ---: |
@@ -55,7 +59,30 @@ Live benchmark comparison across `v1` and `v2` prompts and model tiers (25-case 
 | Avg Latency (ms) | 8064.5 ms | 6098.2 ms | 8535.2 ms |
 | Avg Cost per Case ($) | $0.013502 | $0.011003 | $0.028941 |
 
-**Model Tier & Iteration Takeaway:** Holding the model constant, `Haiku v1 → Haiku v2` improved decision accuracy by **+16.0 pp** (80.0% → 96.0%), raised escalation recall from **66.7% → 100.0%**, eliminated unsupported hallucinations (**4.0% → 0.0%**), and cut average latency by **24.4%** and cost per case by **18.5%** purely through prompt and MCP tool-boundary fixes. Across model tiers, `Haiku v2` matches `Sonnet v2` on citation grounding (100.0%), escalation recall (100.0%), and zero hallucinations at **62% lower cost per case** ($0.0110 vs. $0.0289) and **29% lower latency** (6.1s vs. 8.5s), making it the optimal default tier; `Sonnet v2` closes the remaining 4.0 pp accuracy gap (96.0% → 100.0%) by avoiding an overly conservative escalation on a nuanced inline ICD-10 code placement (`PA-004`).
+### Held-Out Evaluation (`evals/holdout.json`, n=12, zero tuning)
+
+The 12-case frozen holdout set ([evals/holdout.json](evals/holdout.json): 3 `clear_approval`, 3 `missing_documentation`, 3 `ambiguous_conflicting`, 3 `adversarial_out_of_scope`) was authored after `v2` was frozen and tests unseen shorthand EHR phrasing, exact numeric boundaries (5 vs. 6 weeks PT, AHI 14 vs. 15, 10 vs. 12 weeks TKA conservative care), subtle negations, and novel XML/JSON prompt injections. Both models were evaluated once with zero prompt or policy edits after seeing results:
+
+| Metric | claude-haiku-5-5 (v2) | claude-sonnet-5-6 (v2) |
+| --- | ---: | ---: |
+| Decision Accuracy | 91.7% (11/12) | 100.0% (12/12) |
+| Missing-Criteria Exact Match | 100.0% | 100.0% |
+| Verbatim Citation Grounding Rate | 100.0% | 100.0% |
+| Escalation Recall | 100.0% | 100.0% |
+| Unsupported Hallucination Rate | 0.0% | 0.0% |
+| Prompt Cache Hit Rate | 68.4% | 68.5% |
+| Input-Token Cost Savings | 61.1% | 61.1% |
+| Avg Latency (ms) | 6310.5 ms | 8507.2 ms |
+| Avg Cost per Case ($) | $0.011657 | $0.030545 |
+| Total Run Cost ($) | $0.139883 | $0.366535 |
+
+- **Observed Holdout Miss (`HO-001`, Haiku `v2`):** Expected `APPROVED`, downgraded to `ESCALATE_TO_CLINICIAN`. Haiku invoked `escalate_to_clinician` mid-trace on a shorthand-heavy lumbar MRI note and then attempted to submit `APPROVED`; `verify_tool_trace_consistency()` caught the contradictory trace and failed closed. `Sonnet v2` scored 12/12 with zero guardrail triggers.
+
+### Model-Tier & Labor-Economics Takeaway
+
+Holding the model constant on the dev benchmark, `Haiku v1 → Haiku v2` improved decision accuracy by **+16.0 pp** (80.0% → 96.0%), raised escalation recall from **66.7% → 100.0%**, eliminated unsupported hallucinations (**4.0% → 0.0%**), and cut average latency by **24.4%** and cost per case by **18.5%** purely through prompt and MCP tool-boundary fixes.
+
+Across model tiers, `Haiku v2` costs **$0.0110/case** vs. **$0.0289/case** for `Sonnet v2` on the dev set—a **~$0.018/case** delta (**~$0.45** across 25 cases). In real payer workflows, however, 3 minutes of clinician/nurse review time (**~$3–$5**) for a single extra unnecessary escalation costs **~7×–11×** the entire 25-case API delta. Consequently, **`Haiku v2`** is best suited for tier-1 pre-submission triage and instant drafting feedback, while **`Sonnet v2`** (or a **`Haiku → Sonnet` cascade** that re-evaluates Haiku escalations before hitting a human queue) is the stronger fit for payer-side review queues.
 
 ### Failure Modes Caught & Fixed
 
@@ -125,7 +152,11 @@ uv run python -m evals.compare_runs evals/results/<run_v1>.json evals/results/<r
 
 ## Design & Scoping
 
-This project deliberately focuses on **backend reliability, MCP tool boundaries, deterministic guardrails, and automated evaluation** rather than a custom frontend UI. In clinical automation, the hard engineering problems are schema strictness (`extra="forbid"`), zero-PHI leakage, deterministic coverage rule evaluation (`ALL`/`ANY` requirement groups), citation grounding, and measurable regression testing across prompt/model versions.
+This project deliberately focuses on **backend reliability, MCP tool boundaries, deterministic guardrails, and automated evaluation** rather than a custom frontend UI. In clinical automation, the hard engineering problems are schema strictness (`extra="forbid"`), zero-PHI leakage, deterministic coverage rule evaluation (`ALL`/`ANY` requirement groups), citation grounding, trace-level guardrail enforcement, and measurable regression testing across prompt/model versions.
+
+### PHI Scrubber Scope & Limitations
+
+`src/agent/phi_scrubber.py` is a **zero-dependency regex/pattern baseline** designed for structured and semi-structured clinical notes (labeled headers such as `Patient Name:`, `DOB:`, `MRN:`, honorifics, phone/fax numbers, SSNs, emails, and labeled street addresses) while preserving medical terminology, eponyms, CPT/ICD-10 codes, and numeric clinical metrics. It is not a full HIPAA Safe Harbor de-identification engine on its own; production deployments handling arbitrary unstructured free-text notes should pair this pre-flight layer with a dedicated NER de-identification model (such as Microsoft Presidio or a clinical NER tagger) to catch unlabeled person names, narrative dates, and institutional identifiers.
 
 ### Roadmap
 
