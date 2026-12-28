@@ -18,34 +18,39 @@ This document defines the architecture, coding conventions, safety guardrails, a
 
 ```text
 .
+├── .env.example                      # Env var template (ANTHROPIC_API_KEY, CLAUDE_MODEL)
 ├── AGENTS.md                         # Architecture, conventions, and verification commands
 ├── README.md                         # Project overview
 ├── pyproject.toml                    # Dependencies, hatchling build, pytest/ruff/mypy config
 ├── data/
 │   ├── icd10_codes.json              # ICD-10-CM lookup table
-│   └── policies/                     # Structured CMS LCD/NCD coverage policy JSON files
-│       ├── lcd_l34220_lumbar_mri.json
-│       ├── ncd_240_4_cpap_osa.json
-│       ├── lcd_l36715_brca_testing.json
-│       ├── lcd_l36575_total_knee_arthroplasty.json
-│       └── lcd_l39015_lumbar_esi.json
-├── scripts/
-│   └── fetch_cms_policies.py         # [Phase 2] Real CMS policy ingestion / seeding script
+│   ├── policies/                     # Structured CMS LCD/NCD coverage policy JSON files
+│   │   ├── lcd_l34220_lumbar_mri.json
+│   │   ├── ncd_240_4_cpap_osa.json
+│   │   ├── lcd_l36715_brca_testing.json
+│   │   ├── lcd_l36575_total_knee_arthroplasty.json
+│   │   └── lcd_l39015_lumbar_esi.json
+│   └── samples/                      # Sample clinical notes for CLI demos
+│       ├── approval.txt
+│       ├── missing_docs.txt
+│       └── ambiguous.txt
 ├── src/
 │   ├── agent/
 │   │   ├── __init__.py
 │   │   ├── schemas.py                # Strict Pydantic v2 models & citation grounding check
 │   │   ├── phi_scrubber.py           # Pre-flight regex/pattern PHI scrubber
-│   │   └── client.py                 # [Phase 2] Anthropic SDK tool-use loop + prompt caching
+│   │   ├── telemetry.py              # Prompt caching helpers, token/cost estimation, RunTelemetry
+│   │   └── client.py                 # MCP-connected Claude tool-use loop, citation verifier, mock client
 │   ├── mcp_server/
 │   │   ├── __init__.py
 │   │   ├── store.py                  # Deterministic local JSON policy & ICD-10 repository
 │   │   └── server.py                 # Official MCP Python SDK server exposing 4 read-only tools
-│   └── cli.py                        # [Phase 2] Single-note CLI demo entrypoint
+│   └── cli.py                        # Demo-ready Rich CLI (--sample, --note, --mock, --model)
 ├── tests/
 │   ├── test_schemas.py               # Unit tests for Pydantic v2 models & invariants
 │   ├── test_phi_scrubber.py          # Unit tests for PHI redaction & clinical-term preservation
-│   └── test_mcp_server.py            # Unit tests for MCP server tools & policy gap engine
+│   ├── test_mcp_server.py            # Unit tests for MCP server tools & policy gap engine
+│   └── test_agent_loop.py            # Mocked integration tests for agent loop, guardrails, and CLI
 └── evals/
     ├── dataset.json                  # [Phase 3] 25-case synthetic golden evaluation dataset
     └── test_evals.py                 # [Phase 3] Pytest evaluation harness & metrics summary
@@ -55,6 +60,9 @@ This document defines the architecture, coding conventions, safety guardrails, a
 
 - **`src/agent/schemas.py`**: Source of truth for all Pydantic v2 data contracts (`DecisionStatus`, `CriterionEvidence`, `MissingCriterion`, `PriorAuthDecision`, `PolicyCriterion`, `RequirementGroup`, `CoveragePolicy`, `ICD10Code`, `DocumentationGapResult`, `EscalationPacket`). All models use `ConfigDict(extra="forbid")` to catch schema drift immediately.
 - **`src/agent/phi_scrubber.py`**: Pure, deterministic pre-flight PHI scrubber redacting patient/provider names (in labeled headers and honorifics), DOBs, phone/fax numbers, MRNs/account/member IDs, SSNs, emails, and labeled street addresses while preserving medical terminology, eponyms, CPT/HCPCS codes, ICD-10 codes, lab metrics, and therapy durations.
+- **`src/agent/telemetry.py`**: Anthropic ephemeral prompt-caching helpers (`build_cached_system_prompt`, `apply_tool_cache_control`), `ToolCallTrace`, `RunTelemetry`, `TelemetryAccumulator`, and per-model cost estimation (`claude-haiku-5-5`, `claude-sonnet-5-6`, etc.).
+- **`src/agent/client.py`**: `PriorAuthAgent` connecting to `src/mcp_server/server.py` over stdio via `mcp.ClientSession`, pre-flight PHI scrubbing, bounded multi-step Anthropic tool-use loop (`max_turns=8`), strict `PriorAuthDecision` structured output, deterministic `verify_citations()` downgrade guardrail, and offline `MockAnthropicClient`.
+- **`src/cli.py`**: Rich CLI supporting `--sample approval|missing_docs|ambiguous`, `--note <path> --cpt <code>`, `--model`, `--max-turns`, and offline `--mock` mode (loads `.env` via `python-dotenv`).
 - **`src/mcp_server/store.py`**: Loads and validates `data/policies/*.json` and `data/icd10_codes.json` through Pydantic schemas at startup and provides deterministic lookup & rule-evaluation methods.
 - **`src/mcp_server/server.py`**: Official `mcp` Python SDK v2 (`MCPServer`) server exposing exactly 4 read-only/deterministic tools:
   1. `lookup_icd10(query: str)`
@@ -87,6 +95,15 @@ uv run ruff format --check src tests
 
 # Strict static type checking
 uv run mypy src tests
+
+# Offline demo CLI (zero API key, zero spend; exercises real MCP stdio server)
+uv run python src/cli.py --sample approval --mock
+uv run python src/cli.py --sample missing_docs --mock
+uv run python src/cli.py --sample ambiguous --mock
+
+# Live CLI (requires ANTHROPIC_API_KEY in .env or environment)
+uv run python src/cli.py --sample approval
+uv run python src/cli.py --note data/samples/approval.txt --cpt 72148 --model claude-sonnet-5-6
 ```
 
 For Phase 3 evaluations (once implemented):

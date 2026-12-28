@@ -1,0 +1,19 @@
+Patient Name: Robert Henderson
+DOB: 07/22/1962
+MRN: MRN-991405
+Phone: (312) 555-0177
+Attending Physician: Dr. Hannah Morales
+
+Chief Complaint: Evaluation for obstructive sleep apnea and CPAP therapy.
+
+History of Present Illness:
+63-year-old male seen in face-to-face sleep clinic evaluation for loud snoring and daytime sleepiness.
+Diagnosis listed as obstructive sleep apnea (G47.33).
+
+Diagnostic Data (Conflicting Documentation):
+Clinic intake note states the patient had a home sleep apnea test with an AHI of 19 events/hour.
+However, there is a discrepancy with the attached formal polysomnography lab summary dated two weeks later, which reports an AHI of 4.2 events/hour (normal, no OSA demonstrated).
+No addendum reconciles these contradictory sleep study findings, and no cardiovascular comorbidities are documented.
+
+Plan:
+Requesting continuous positive airway pressure device (HCPCS E0601).

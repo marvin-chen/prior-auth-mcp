@@ -1,0 +1,19 @@
+Patient Name: Jordan Alvarez
+DOB: 04/18/1976
+MRN: MRN-884210
+Phone: (415) 555-0192
+Address: 742 Evergreen Terrace, San Francisco, CA 94107
+Referring Physician: Dr. Evelyn Carter
+
+Chief Complaint: Persistent lower back pain radiating down the left leg.
+
+History of Present Illness:
+49-year-old male presenting with a 10-week history of worsening lower back pain radiating into the left lateral calf and dorsum of the foot.
+Patient completed 8 weeks of physician-directed physical therapy (twice weekly) along with scheduled oral naproxen 500 mg BID and activity modification without significant clinical improvement.
+
+Physical Exam:
+Lumbar spine exam demonstrates tenderness over L4-L5, positive left straight-leg raise test at 35 degrees, and diminished sensation in the left L5 dermatome with 4+/5 left EHL strength.
+
+Assessment & Plan:
+Diagnosis: Lumbar radiculopathy (M54.16).
+Order: Lumbar spine MRI without contrast (CPT 72148) to evaluate for nerve root compression prior to interventional planning.
