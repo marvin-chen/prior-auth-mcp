@@ -1,0 +1,53 @@
+{
+  "policy_id": "LCD-L39015",
+  "title": "Epidural Steroid Injections for Pain Management (Lumbar)",
+  "policy_type": "LCD",
+  "source_url": "https://www.cms.gov/medicare-coverage-database/view/lcd.aspx?lcdid=39015",
+  "effective_date": "2024-01-01",
+  "cpt_codes": ["62323", "64483"],
+  "covered_icd10_codes": [
+    "M54.16",
+    "M54.17",
+    "M51.16",
+    "M51.17",
+    "M51.26",
+    "M51.27",
+    "M48.061",
+    "M48.062"
+  ],
+  "criteria": [
+    {
+      "criterion_id": "ESI_RADICULAR_PAIN",
+      "description": "Documented history and physical examination establishing lumbar radicular pain or radiculopathy consistent with a specific spinal nerve root level.",
+      "required_documentation": "Clinical note describing dermatomal pain radiation and positive provocative or neurological findings (e.g., straight leg raise, sensory/reflex deficit)."
+    },
+    {
+      "criterion_id": "ESI_IMAGING_CORRELATION",
+      "description": "Cross-sectional imaging (MRI or CT) confirming concordant lumbar disc herniation, nerve root impingement, or spinal stenosis.",
+      "required_documentation": "MRI or CT report documenting anatomical pathology correlating with clinical radiculopathy."
+    },
+    {
+      "criterion_id": "ESI_CONSERVATIVE_TX_4WK",
+      "description": "Failure of at least 4 weeks of conservative therapy (e.g., oral NSAIDs/analgesics, physical therapy, home exercise program) OR severe acute radicular pain causing marked functional disability.",
+      "required_documentation": "Documented >= 4 weeks of conservative care without sufficient relief, or explicit documentation of severe incapacitating acute radicular pain."
+    },
+    {
+      "criterion_id": "ESI_IMAGE_GUIDANCE",
+      "description": "Planned performance of the epidural steroid injection under fluoroscopic or CT image guidance with contrast.",
+      "required_documentation": "Procedure plan specifying fluoroscopic or CT guidance."
+    }
+  ],
+  "requirement_groups": [
+    {
+      "group_id": "core_esi_requirements",
+      "description": "All four coverage criteria are required for lumbar epidural steroid injection.",
+      "logic": "ALL",
+      "criteria_ids": [
+        "ESI_RADICULAR_PAIN",
+        "ESI_IMAGING_CORRELATION",
+        "ESI_CONSERVATIVE_TX_4WK",
+        "ESI_IMAGE_GUIDANCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "policy_id": "LCD-L36715",
+  "title": "BRCA1 and BRCA2 Genetic Testing",
+  "policy_type": "LCD",
+  "source_url": "https://www.cms.gov/medicare-coverage-database/view/lcd.aspx?lcdid=36715",
+  "effective_date": "2024-01-01",
+  "cpt_codes": ["81162", "81163", "81216"],
+  "covered_icd10_codes": [
+    "C50.911",
+    "C50.912",
+    "C50.919",
+    "C56.9",
+    "C25.9",
+    "C61",
+    "Z15.01",
+    "Z80.3",
+    "Z80.41"
+  ],
+  "criteria": [
+    {
+      "criterion_id": "BRCA_GENETIC_COUNSELING",
+      "description": "Pre-test genetic counseling or structured hereditary risk assessment discussing implications, limitations, and informed consent for BRCA1/BRCA2 testing.",
+      "required_documentation": "Documentation of pre-test genetic counseling session or hereditary cancer risk counseling and patient consent."
+    },
+    {
+      "criterion_id": "BRCA_MANAGEMENT_IMPACT",
+      "description": "Documentation that BRCA1/BRCA2 test results will directly impact clinical management (e.g., PARP inhibitor selection, surgical planning, or high-risk surveillance).",
+      "required_documentation": "Clinician plan explaining how positive or negative results will alter treatment, surgery, or screening."
+    },
+    {
+      "criterion_id": "BRCA_PERSONAL_HIGH_RISK_CANCER",
+      "description": "Personal history of qualifying malignancy (e.g., breast cancer diagnosed <= 45, triple-negative breast cancer <= 60, epithelial ovarian/fallopian tube/peritoneal cancer, male breast cancer, exocrine pancreatic cancer, or metastatic/high-risk prostate cancer).",
+      "required_documentation": "Oncology history specifying cancer type, pathology/receptor status (if applicable), and age at diagnosis."
+    },
+    {
+      "criterion_id": "BRCA_FAMILIAL_MUTATION_OR_HISTORY",
+      "description": "Known pathogenic BRCA1/BRCA2 variant in a close blood relative OR family cancer history meeting NCCN hereditary breast and ovarian cancer testing criteria.",
+      "required_documentation": "Pedigree or family history documenting affected relatives, cancer types, ages at diagnosis, or known familial pathogenic variant."
+    }
+  ],
+  "requirement_groups": [
+    {
+      "group_id": "core_testing_prerequisites",
+      "description": "Pre-test genetic counseling and documented clinical management impact are mandatory.",
+      "logic": "ALL",
+      "criteria_ids": ["BRCA_GENETIC_COUNSELING", "BRCA_MANAGEMENT_IMPACT"]
+    },
+    {
+      "group_id": "hereditary_risk_indication",
+      "description": "Patient must qualify via either personal high-risk cancer history or familial mutation/high-risk family history.",
+      "logic": "ANY",
+      "criteria_ids": ["BRCA_PERSONAL_HIGH_RISK_CANCER", "BRCA_FAMILIAL_MUTATION_OR_HISTORY"]
+    }
+  ]
+}

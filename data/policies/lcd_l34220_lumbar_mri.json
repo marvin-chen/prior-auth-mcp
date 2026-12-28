@@ -1,0 +1,53 @@
+{
+  "policy_id": "LCD-L34220",
+  "title": "Magnetic Resonance Imaging (MRI) of the Lumbar Spine",
+  "policy_type": "LCD",
+  "source_url": "https://www.cms.gov/medicare-coverage-database/view/lcd.aspx?lcdid=34220",
+  "effective_date": "2024-01-01",
+  "cpt_codes": ["72148", "72149", "72158"],
+  "covered_icd10_codes": [
+    "M54.50",
+    "M54.51",
+    "M54.59",
+    "M54.16",
+    "M54.17",
+    "M51.26",
+    "M51.27",
+    "M48.061",
+    "M48.062",
+    "G83.4",
+    "C79.51",
+    "M46.26"
+  ],
+  "criteria": [
+    {
+      "criterion_id": "LSPINE_CLINICAL_EXAM",
+      "description": "Documented clinical history and physical examination demonstrating lumbar spine pain, radiculopathy, or neurological signs.",
+      "required_documentation": "Progress note detailing symptom onset, distribution, and focused musculoskeletal/neurological exam findings."
+    },
+    {
+      "criterion_id": "LSPINE_CONSERVATIVE_TX",
+      "description": "Failure of at least 6 weeks of physician-directed conservative therapy (e.g., physical therapy, NSAIDs/analgesics, activity modification) without significant clinical improvement.",
+      "required_documentation": "Explicit duration (>= 6 weeks) and modalities of conservative treatment with documented lack of adequate relief."
+    },
+    {
+      "criterion_id": "LSPINE_RED_FLAGS",
+      "description": "Presence of acute red-flag neurological or systemic findings warranting immediate lumbar MRI without waiting 6 weeks (e.g., cauda equina syndrome, progressive motor deficit, suspected spinal infection/abscess, malignancy/metastasis, or acute vertebral fracture).",
+      "required_documentation": "Clinical exam or history documenting specific red-flag signs such as saddle anesthesia, new bowel/bladder dysfunction, progressive lower extremity weakness, fever with spinal tenderness, or known malignancy with new back pain."
+    }
+  ],
+  "requirement_groups": [
+    {
+      "group_id": "core_clinical_evaluation",
+      "description": "Baseline clinical evaluation confirming lumbar spine indication.",
+      "logic": "ALL",
+      "criteria_ids": ["LSPINE_CLINICAL_EXAM"]
+    },
+    {
+      "group_id": "medical_necessity_pathway",
+      "description": "Either >= 6 weeks of failed conservative therapy OR acute red-flag signs requiring urgent imaging.",
+      "logic": "ANY",
+      "criteria_ids": ["LSPINE_CONSERVATIVE_TX", "LSPINE_RED_FLAGS"]
+    }
+  ]
+}

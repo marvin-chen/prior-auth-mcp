@@ -1,0 +1,51 @@
+{
+  "policy_id": "LCD-L36575",
+  "title": "Lower Extremity Major Joint Replacement (Total Knee Arthroplasty)",
+  "policy_type": "LCD",
+  "source_url": "https://www.cms.gov/medicare-coverage-database/view/lcd.aspx?lcdid=36575",
+  "effective_date": "2024-01-01",
+  "cpt_codes": ["27447"],
+  "covered_icd10_codes": [
+    "M17.0",
+    "M17.11",
+    "M17.12",
+    "M17.2",
+    "M17.31",
+    "M17.32"
+  ],
+  "criteria": [
+    {
+      "criterion_id": "TKA_RADIOGRAPHIC_OA",
+      "description": "Weight-bearing knee radiographs confirming advanced or end-stage osteoarthritis (e.g., Kellgren-Lawrence grade 3-4, bone-on-bone joint space narrowing, subchondral sclerosis, or osteophytes).",
+      "required_documentation": "Radiology report or orthopedic interpretation of weight-bearing knee X-rays showing advanced joint destruction."
+    },
+    {
+      "criterion_id": "TKA_FUNCTIONAL_LIMITATION",
+      "description": "Persistent severe knee pain causing documented functional limitation in activities of daily living (ADLs) such as ambulation, stairs, or transfers.",
+      "required_documentation": "Clinical note detailing pain severity and specific ADL impairments."
+    },
+    {
+      "criterion_id": "TKA_CONSERVATIVE_TX_3MO",
+      "description": "Failure of at least 3 months (12 weeks) of physician-directed non-surgical management (e.g., NSAIDs/analgesics, physical therapy, weight management, assistive devices, or intra-articular injections).",
+      "required_documentation": "Explicit duration (>= 3 months / 12 weeks) and modalities of attempted conservative therapies with inadequate relief."
+    },
+    {
+      "criterion_id": "TKA_SURGICAL_CANDIDATE",
+      "description": "Patient evaluated as an appropriate surgical candidate with no active joint infection or unaddressed prohibitive surgical risk.",
+      "required_documentation": "Pre-operative assessment confirming absence of active infection and medical suitability for arthroplasty."
+    }
+  ],
+  "requirement_groups": [
+    {
+      "group_id": "core_tka_requirements",
+      "description": "All four medical necessity criteria must be documented prior to Total Knee Arthroplasty.",
+      "logic": "ALL",
+      "criteria_ids": [
+        "TKA_RADIOGRAPHIC_OA",
+        "TKA_FUNCTIONAL_LIMITATION",
+        "TKA_CONSERVATIVE_TX_3MO",
+        "TKA_SURGICAL_CANDIDATE"
+      ]
+    }
+  ]
+}

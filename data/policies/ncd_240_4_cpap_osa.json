@@ -1,0 +1,48 @@
+{
+  "policy_id": "NCD-240.4",
+  "title": "Continuous Positive Airway Pressure (CPAP) Therapy for Obstructive Sleep Apnea (OSA)",
+  "policy_type": "NCD",
+  "source_url": "https://www.cms.gov/medicare-coverage-database/view/ncd.aspx?ncdid=226",
+  "effective_date": "2024-01-01",
+  "cpt_codes": ["E0601"],
+  "covered_icd10_codes": [
+    "G47.33",
+    "G47.30"
+  ],
+  "criteria": [
+    {
+      "criterion_id": "CPAP_F2F_EVAL",
+      "description": "Face-to-face clinical evaluation by the treating practitioner prior to sleep testing documenting signs and symptoms of obstructive sleep apnea.",
+      "required_documentation": "Clinical encounter note describing OSA symptoms (e.g., snoring, witnessed apneas, daytime fatigue/sleepiness) and physical exam."
+    },
+    {
+      "criterion_id": "CPAP_SLEEP_STUDY",
+      "description": "Qualifying facility-based polysomnography (PSG) or Type II/III/IV home sleep apnea test (HSAT) confirming diagnosis of OSA.",
+      "required_documentation": "Sleep study report or physician summary specifying study type and measured AHI or RDI value."
+    },
+    {
+      "criterion_id": "CPAP_AHI_GE_15",
+      "description": "Documented Apnea-Hypopnea Index (AHI) or Respiratory Disturbance Index (RDI) >= 15 events per hour.",
+      "required_documentation": "Numeric AHI or RDI >= 15 events/hour documented from qualifying sleep study."
+    },
+    {
+      "criterion_id": "CPAP_AHI_5_TO_14_WITH_SYMPTOMS",
+      "description": "Documented AHI or RDI >= 5 and <= 14 events per hour WITH documented symptoms or comorbidities (excessive daytime sleepiness, impaired cognition, mood disorder, insomnia, hypertension, ischemic heart disease, or history of stroke).",
+      "required_documentation": "Numeric AHI/RDI between 5 and 14 events/hour plus explicit documentation of at least one qualifying symptom or cardiovascular comorbidity."
+    }
+  ],
+  "requirement_groups": [
+    {
+      "group_id": "core_osa_workup",
+      "description": "Both face-to-face clinical evaluation and a qualifying sleep study are mandatory.",
+      "logic": "ALL",
+      "criteria_ids": ["CPAP_F2F_EVAL", "CPAP_SLEEP_STUDY"]
+    },
+    {
+      "group_id": "ahi_severity_pathway",
+      "description": "Sleep study must meet either AHI >= 15 OR AHI 5-14 with qualifying symptoms/comorbidities.",
+      "logic": "ANY",
+      "criteria_ids": ["CPAP_AHI_GE_15", "CPAP_AHI_5_TO_14_WITH_SYMPTOMS"]
+    }
+  ]
+}
