@@ -8,34 +8,27 @@ Clinical prior authorization is slow, manual, and error-prone—yet naive LLM wr
 
 `prior-auth-mcp` separates **clinical reasoning** (Claude) from **deterministic policy & safety enforcement** (pre-flight PHI scrubbing, MCP coverage tools, and post-flight verbatim citation verification):
 
-```text
-Clinical Note + Requested CPT/HCPCS Code
-                 │
-                 ▼
-┌────────────────────────────────────┐
-│ 1. Pre-Flight PHI Scrubber         │  src/agent/phi_scrubber.py
-│    Redacts names, DOB, MRN, phone, │  Preserves CPT/ICD-10 codes,
-│    SSN, email, address before API  │  durations, and clinical metrics
-└────────────────┬───────────────────┘
-                 │ (scrubbed text only)
-                 ▼
-┌────────────────────────────────────┐      MCP (stdio)      ┌──────────────────────────────────┐
-│ 2. Claude SDK Agent Loop           │ ◄───────────────────► │ 3. prior-auth-mcp Server         │
-│    src/agent/client.py             │                       │    src/mcp_server/server.py      │
-│    • Ephemeral prompt caching      │                       │                                  │
-│    • Bounded max_turns=8           │                       │ Deterministic read-only tools:   │
-│    • Strict PriorAuthDecision tool │                       │ • lookup_icd10                   │
-│    • Token/cache/cost telemetry    │                       │ • get_coverage_policy            │
-└────────────────┬───────────────────┘                       │ • check_documentation_gap        │
-                 │                                           │ • escalate_to_clinician          │
-                 ▼                                           └────────────────┬─────────────────┘
-┌────────────────────────────────────┐                                        │
-│ 4. Deterministic Citation Verifier │  verify_citations()                    ▼
-│    Every verbatim_quote must match │                       ┌──────────────────────────────────┐
-│    the scrubbed note word-for-word │                       │ Seeded CMS LCD/NCD & ICD-10 Store│
-│    else -> ESCALATE_TO_CLINICIAN   │                       │ data/policies/*.json             │
-└────────────────────────────────────┘                       └──────────────────────────────────┘
+```mermaid
+flowchart TB
+    input["Clinical Note + Requested CPT/HCPCS Code"]
+    phi["1. Pre-Flight PHI Scrubber (src/agent/phi_scrubber.py)\nRedacts names, DOB, MRN, phone, SSN, email, address\nPreserves CPT/ICD-10 codes, durations, clinical metrics"]
+    agent["2. Claude SDK Agent Loop (src/agent/client.py)\nEphemeral prompt caching · Bounded max_turns=8\nStrict PriorAuthDecision tool · Token/cache/cost telemetry"]
+    mcp["3. prior-auth-mcp Server (src/mcp_server/server.py)\nDeterministic read-only tools:\nlookup_icd10 · get_coverage_policy\ncheck_documentation_gap · escalate_to_clinician"]
+    store["Seeded CMS LCD/NCD & ICD-10 Store\ndata/policies/*.json · data/icd10_codes.json"]
+    verify["4. Deterministic Citation Verifier (verify_citations)\nEvery verbatim_quote must match scrubbed note word-for-word\nelse auto-downgrade -> ESCALATE_TO_CLINICIAN"]
+    output["Validated PriorAuthDecision Packet\nAPPROVED | MISSING_DOCUMENTATION | ESCALATE_TO_CLINICIAN | OUT_OF_SCOPE"]
+
+    input --> phi
+    phi -->|"scrubbed text only"| agent
+    agent <-->|"MCP (stdio)"| mcp
+    mcp --> store
+    agent --> verify
+    verify --> output
 ```
+
+### Rich CLI Trace
+
+![prior-auth-mcp Rich CLI Trace](docs/cli-trace.png)
 
 ### Seeded CMS Coverage Policies
 
