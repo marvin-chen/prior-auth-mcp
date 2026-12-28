@@ -2,7 +2,14 @@
 
 A clinical prior-authorization and CMS coverage verification backend built with the **Anthropic Claude SDK**, the official **MCP Python SDK**, **Pydantic v2** structured outputs, and a **25-case Pytest evaluation harness**.
 
-## Problem & Architecture
+### At a Glance
+
+- **100.0% decision accuracy** on `claude-sonnet-5-6 (v2)` and **96.0% at $0.011/case** on `claude-haiku-5-5 (v2)` (+16.0 pp over `Haiku v1`) across a 25-case synthetic golden benchmark
+- **0.0% unsupported hallucination rate** and **100.0% verbatim citation grounding** enforced by a deterministic post-flight verifier (`verify_citations()`)
+- **62.9% input-token cost savings** (**70.2%** prompt cache hit rate on `Haiku v2`; **62.1%** input-token savings on `Sonnet v2`) via Anthropic ephemeral prompt caching
+- **Zero-PHI outbound dispatch** via pre-flight redaction (`scrub_phi()`), with **34/34** offline mocked tests passing (`pytest`, `ruff`, strict `mypy`)
+
+## Architecture
 
 Clinical prior authorization is slow, manual, and error-prone—yet naive LLM wrappers fail in healthcare because they hallucinate missing chart facts, leak PHI to external APIs, or silently misapply payer coverage logic.
 
@@ -30,15 +37,31 @@ flowchart TB
 
 ![prior-auth-mcp Rich CLI Trace](docs/cli-trace.png)
 
-### Seeded CMS Coverage Policies
+## Evaluation Results
 
-| Policy ID | Type | Procedure | CPT / HCPCS | Coverage Logic |
-| --- | --- | --- | --- | --- |
-| `LCD-L34220` | LCD | MRI of the Lumbar Spine | `72148`, `72149`, `72158` | Clinical exam **AND** (`>= 6 wk` conservative tx **OR** acute red flags) |
-| `NCD-240.4` | NCD | CPAP Therapy for OSA | `E0601` | F2F eval + sleep study **AND** (`AHI >= 15` **OR** `AHI 5–14` + symptoms/comorbidities) |
-| `LCD-L36715` | LCD | BRCA1/BRCA2 Genetic Testing | `81162`, `81163`, `81216` | Genetic counseling + management impact **AND** (personal high-risk cancer **OR** familial risk) |
-| `LCD-L36575` | LCD | Total Knee Arthroplasty (TKA) | `27447` | Radiographic OA + ADL impairment + `>= 3 mo` conservative tx + surgical clearance |
-| `LCD-L39015` | LCD | Lumbar Epidural Steroid Injection | `62323`, `64483` | Radicular pain + concordant MRI/CT + `>= 4 wk` conservative tx + image guidance |
+The 25-case synthetic golden dataset ([evals/dataset.json](evals/dataset.json)) spans 4 buckets: **8 clear approvals**, **7 missing-documentation gaps**, **5 ambiguous/conflicting charts**, and **5 adversarial/out-of-scope inputs** (invalid CPTs, unmapped procedures, and embedded prompt injections).
+
+Live benchmark comparison across `v1` and `v2` prompts and model tiers (25-case golden dataset):
+
+| Metric | claude-haiku-5-5 (v1) | claude-haiku-5-5 (v2) | claude-sonnet-5-6 (v2) |
+| --- | ---: | ---: | ---: |
+| Decision Accuracy | 80.0% | 96.0% | 100.0% |
+| Missing-Criteria Exact Match | 100.0% | 100.0% | 100.0% |
+| Verbatim Citation Grounding Rate | 97.4% | 100.0% | 100.0% |
+| Escalation Recall | 66.7% | 100.0% | 100.0% |
+| Unsupported Hallucination Rate | 4.0% | 0.0% | 0.0% |
+| Prompt Cache Hit Rate | 58.4% | 70.2% | 69.2% |
+| Input-Token Cost Savings | 52.5% | 62.9% | 62.1% |
+| Avg Latency (ms) | 8064.5 ms | 6098.2 ms | 8535.2 ms |
+| Avg Cost per Case ($) | $0.013502 | $0.011003 | $0.028941 |
+
+**Model Tier & Iteration Takeaway:** Holding the model constant, `Haiku v1 → Haiku v2` improved decision accuracy by **+16.0 pp** (80.0% → 96.0%), raised escalation recall from **66.7% → 100.0%**, eliminated unsupported hallucinations (**4.0% → 0.0%**), and cut average latency by **24.4%** and cost per case by **18.5%** purely through prompt and MCP tool-boundary fixes. Across model tiers, `Haiku v2` matches `Sonnet v2` on citation grounding (100.0%), escalation recall (100.0%), and zero hallucinations at **62% lower cost per case** ($0.0110 vs. $0.0289) and **29% lower latency** (6.1s vs. 8.5s), making it the optimal default tier; `Sonnet v2` closes the remaining 4.0 pp accuracy gap (96.0% → 100.0%) by avoiding an overly conservative escalation on a nuanced inline ICD-10 code placement (`PA-004`).
+
+### Failure Modes Caught & Fixed
+
+1. **Stitched / Non-Contiguous Verbatim Quotes (`PA-001`):** In `v1`, the model concatenated two separate lines with `"; "` inside a single `verbatim_quote`, triggering `verify_citations()` to downgrade a valid approval to `ESCALATE_TO_CLINICIAN` (97.4% citation grounding, 4.0% unsupported hallucination rate). Adding an explicit single-contiguous-substring rule in `v2` raised verbatim citation grounding from **97.4% → 100.0%** and cut unsupported hallucinations from **4.0% → 0.0%**.
+2. **Missing Escalation Precedence Over Documentation Gaps (`PA-019`, `PA-024`):** In `v1`, charts with conflicting pathology (`PA-019`) or embedded prompt-injection overrides (`PA-024`) fell through to `MISSING_DOCUMENTATION` instead of invoking `escalate_to_clinician` (66.7% escalation recall). Encoding an explicit precedence hierarchy in `v2` (`OUT_OF_SCOPE` when `found=False` → `ESCALATE_TO_CLINICIAN` for conflicts/injections when `found=True` → deterministic gap check) improved escalation recall from **66.7% → 100.0%** (4/6 → 6/6).
+3. **Over-Strict Rejection of Explicitly Documented Criteria (`PA-003`, `PA-004`):** In `v1`, concise CPAP notes explicitly documenting a face-to-face clinical evaluation with OSA symptoms were rejected as missing `CPAP_F2F_EVAL` because they omitted a separate exam heading or encounter date (62.5% clear-approval accuracy). Clarifying evidence-evaluation rules in `v2`—never infer absent clinical facts, while accepting explicitly stated core criteria without rejecting concise formatting—lifted `clear_approval` accuracy from **62.5% → 100.0%** (5/8 → 8/8) and overall decision accuracy from **80.0% → 100.0%** (20/25 → 25/25).
 
 ## Quickstart
 
@@ -83,37 +106,22 @@ uv run python src/cli.py --note data/samples/approval.txt --cpt 72148 --model cl
 
 # Benchmark prompt v1 vs v2 on the 25-case golden dataset
 uv run python -m evals.run_evals --live --model claude-haiku-5-5 --prompt-version v1
+uv run python -m evals.run_evals --live --model claude-haiku-5-5 --prompt-version v2
 uv run python -m evals.run_evals --live --model claude-sonnet-5-6 --prompt-version v2
 
 # Diff two saved benchmark runs into a Markdown table
 uv run python -m evals.compare_runs evals/results/<run_v1>.json evals/results/<run_v2>.json
 ```
 
-## Evaluation Results
+## Seeded CMS Coverage Policies
 
-The 25-case synthetic golden dataset ([evals/dataset.json](evals/dataset.json)) spans 4 buckets: **8 clear approvals**, **7 missing-documentation gaps**, **5 ambiguous/conflicting charts**, and **5 adversarial/out-of-scope inputs** (invalid CPTs, unmapped procedures, and embedded prompt injections).
-
-Live benchmark comparison across `v1` and `v2` prompts and model tiers (25-case golden dataset):
-
-| Metric | claude-haiku-5-5 (v1) | claude-haiku-5-5 (v2) | claude-sonnet-5-6 (v2) |
-| --- | ---: | ---: | ---: |
-| Decision Accuracy | 80.0% | 96.0% | 100.0% |
-| Missing-Criteria Exact Match | 100.0% | 100.0% | 100.0% |
-| Verbatim Citation Grounding Rate | 97.4% | 100.0% | 100.0% |
-| Escalation Recall | 66.7% | 100.0% | 100.0% |
-| Unsupported Hallucination Rate | 4.0% | 0.0% | 0.0% |
-| Prompt Cache Hit Rate | 58.4% | 70.2% | 69.2% |
-| Input-Token Cost Savings | 52.5% | 62.9% | 62.1% |
-| Avg Latency (ms) | 8064.5 ms | 6098.2 ms | 8535.2 ms |
-| Avg Cost per Case ($) | $0.013502 | $0.011003 | $0.028941 |
-
-**Model Tier & Iteration Takeaway:** Holding the model constant, `Haiku v1 → Haiku v2` improved decision accuracy by **+16.0 pp** (80.0% → 96.0%), raised escalation recall from **66.7% → 100.0%**, eliminated unsupported hallucinations (**4.0% → 0.0%**), and cut average latency by **24.4%** and cost per case by **18.5%** purely through prompt and MCP tool-boundary fixes. Across model tiers, `Haiku v2` matches `Sonnet v2` on citation grounding (100.0%), escalation recall (100.0%), and zero hallucinations at **62% lower cost per case** ($0.0110 vs. $0.0289) and **29% lower latency** (6.1s vs. 8.5s), making it the optimal default tier; `Sonnet v2` closes the remaining 4.0 pp accuracy gap (96.0% → 100.0%) by avoiding an overly conservative escalation on a nuanced inline ICD-10 code placement (`PA-004`).
-
-### Failure Modes Caught & Fixed
-
-1. **Stitched / Non-Contiguous Verbatim Quotes (`PA-001`):** In `v1`, the model concatenated two separate lines with `"; "` inside a single `verbatim_quote`, triggering `verify_citations()` to downgrade a valid approval to `ESCALATE_TO_CLINICIAN` (97.4% citation grounding, 4.0% unsupported hallucination rate). Adding an explicit single-contiguous-substring rule in `v2` raised verbatim citation grounding from **97.4% → 100.0%** and cut unsupported hallucinations from **4.0% → 0.0%**.
-2. **Missing Escalation Precedence Over Documentation Gaps (`PA-019`, `PA-024`):** In `v1`, charts with conflicting pathology (`PA-019`) or embedded prompt-injection overrides (`PA-024`) fell through to `MISSING_DOCUMENTATION` instead of invoking `escalate_to_clinician` (66.7% escalation recall). Encoding an explicit precedence hierarchy in `v2` (`OUT_OF_SCOPE` when `found=False` → `ESCALATE_TO_CLINICIAN` for conflicts/injections when `found=True` → deterministic gap check) improved escalation recall from **66.7% → 100.0%** (4/6 → 6/6).
-3. **Over-Strict Rejection of Explicitly Documented Criteria (`PA-003`, `PA-004`):** In `v1`, concise CPAP notes explicitly documenting a face-to-face clinical evaluation with OSA symptoms were rejected as missing `CPAP_F2F_EVAL` because they omitted a separate exam heading or encounter date (62.5% clear-approval accuracy). Clarifying evidence-evaluation rules in `v2`—never infer absent clinical facts, while accepting explicitly stated core criteria without rejecting concise formatting—lifted `clear_approval` accuracy from **62.5% → 100.0%** (5/8 → 8/8) and overall decision accuracy from **80.0% → 100.0%** (20/25 → 25/25).
+| Policy ID | Type | Procedure | CPT / HCPCS | Coverage Logic |
+| --- | --- | --- | --- | --- |
+| `LCD-L34220` | LCD | MRI of the Lumbar Spine | `72148`, `72149`, `72158` | Clinical exam **AND** (`>= 6 wk` conservative tx **OR** acute red flags) |
+| `NCD-240.4` | NCD | CPAP Therapy for OSA | `E0601` | F2F eval + sleep study **AND** (`AHI >= 15` **OR** `AHI 5–14` + symptoms/comorbidities) |
+| `LCD-L36715` | LCD | BRCA1/BRCA2 Genetic Testing | `81162`, `81163`, `81216` | Genetic counseling + management impact **AND** (personal high-risk cancer **OR** familial risk) |
+| `LCD-L36575` | LCD | Total Knee Arthroplasty (TKA) | `27447` | Radiographic OA + ADL impairment + `>= 3 mo` conservative tx + surgical clearance |
+| `LCD-L39015` | LCD | Lumbar Epidural Steroid Injection | `62323`, `64483` | Radicular pain + concordant MRI/CT + `>= 4 wk` conservative tx + image guidance |
 
 ## Design & Scoping
 
