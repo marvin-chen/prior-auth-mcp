@@ -180,6 +180,7 @@ async def test_compare_runs_generates_markdown_diff_table(
 
 
 def test_live_mode_exits_cleanly_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("evals.run_evals.load_dotenv", lambda *_args, **_kwargs: False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     exit_code = run_evals_main(["--live", "--no-save"])
     assert exit_code == 1

@@ -442,6 +442,7 @@ def test_cli_mock_samples_run_offline(
 
 
 def test_cli_live_mode_exits_cleanly_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("cli.load_dotenv", lambda *_args, **_kwargs: False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     buffer = StringIO()
     console = Console(file=buffer, force_terminal=False, width=120)
