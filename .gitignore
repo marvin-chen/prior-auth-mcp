@@ -12,8 +12,9 @@ build/
 .mypy_cache/
 .ruff_cache/
 
-# Local secrets & SQLite
+# Local secrets, SQLite, and local eval run outputs
 .env
 .env.local
 *.db
 *.sqlite3
+evals/results/*.json

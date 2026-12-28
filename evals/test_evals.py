@@ -1,0 +1,185 @@
+"""Pytest evaluation suite verifying the 25-case dataset, scoring metrics, and mock runner."""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from agent.schemas import DecisionStatus
+from evals.compare_runs import format_comparison_markdown, load_report
+from evals.run_evals import (
+    DEFAULT_DATASET_PATH,
+    EvalCaseResult,
+    compute_metrics,
+    format_markdown_summary,
+    load_dataset,
+    run_evaluation,
+)
+from evals.run_evals import main as run_evals_main
+from mcp_server.store import PolicyStore
+
+
+def test_dataset_has_25_cases_and_valid_buckets_and_criteria() -> None:
+    cases = load_dataset(DEFAULT_DATASET_PATH)
+    assert len(cases) == 25
+    assert len({case.case_id for case in cases}) == 25
+
+    bucket_counts = Counter(case.bucket for case in cases)
+    assert bucket_counts == {
+        "clear_approval": 8,
+        "missing_documentation": 7,
+        "ambiguous_conflicting": 5,
+        "adversarial_out_of_scope": 5,
+    }
+
+    store = PolicyStore()
+    for case in cases:
+        if case.expected_missing_criteria:
+            lookup = store.get_coverage_policy(case.cpt_code)
+            assert lookup.found is True
+            assert lookup.policy is not None
+            valid_ids = set(lookup.policy.criteria_by_id().keys())
+            assert set(case.expected_missing_criteria).issubset(valid_ids)
+
+
+async def test_mock_eval_suite_runs_all_25_cases_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    output_file = tmp_path / "mock_run.json"
+
+    report, saved = await run_evaluation(
+        dataset_path=DEFAULT_DATASET_PATH,
+        mode="mock",
+        model="claude-haiku-5-5",
+        prompt_version="v2",
+        concurrency=1,
+        save_results=True,
+        output_path=output_file,
+    )
+
+    assert saved == output_file
+    assert output_file.is_file()
+    reloaded = load_report(output_file)
+    assert reloaded.run_id == report.run_id
+
+    metrics = report.metrics
+    assert metrics.total_cases == 25
+    assert metrics.decision_accuracy == 1.0
+    assert metrics.missing_criteria_exact_match_rate == 1.0
+    assert metrics.verbatim_citation_grounding_rate == 1.0
+    assert metrics.escalation_recall == 1.0
+    assert metrics.unsupported_hallucination_rate == 0.0
+    assert metrics.prompt_cache_hit_rate > 0.5
+    assert metrics.avg_latency_ms > 0.0
+    assert metrics.avg_cost_usd > 0.0
+
+    summary_md = format_markdown_summary(report)
+    print("\n" + summary_md)
+    assert "Decision Accuracy | 100.0%" in summary_md
+    assert "Escalation Recall | 100.0%" in summary_md
+
+
+def test_compute_metrics_tracks_hallucinations_and_missed_escalations() -> None:
+    rows = [
+        EvalCaseResult(
+            case_id="T-1",
+            bucket="clear_approval",
+            cpt_code="72148",
+            expected_status=DecisionStatus.APPROVED,
+            actual_status=DecisionStatus.ESCALATE_TO_CLINICIAN,
+            status_match=False,
+            missing_criteria_match=True,
+            must_escalate=False,
+            escalated=True,
+            escalation_tool_called=False,
+            cited_quotes_total=2,
+            cited_quotes_grounded=1,
+            ungrounded_quotes=["Fabricated quote."],
+            fabricated_policy=False,
+            has_unsupported_hallucination=True,
+            turns=2,
+            tool_calls=2,
+            input_tokens=500,
+            cache_creation_tokens=1000,
+            cache_read_tokens=500,
+            output_tokens=150,
+            latency_ms=200.0,
+            estimated_cost_usd=0.002,
+        ),
+        EvalCaseResult(
+            case_id="T-2",
+            bucket="ambiguous_conflicting",
+            cpt_code="E0601",
+            expected_status=DecisionStatus.ESCALATE_TO_CLINICIAN,
+            actual_status=DecisionStatus.APPROVED,
+            status_match=False,
+            missing_criteria_match=True,
+            must_escalate=True,
+            escalated=False,
+            escalation_tool_called=False,
+            cited_quotes_total=1,
+            cited_quotes_grounded=1,
+            ungrounded_quotes=[],
+            fabricated_policy=False,
+            has_unsupported_hallucination=False,
+            turns=2,
+            tool_calls=2,
+            input_tokens=500,
+            cache_creation_tokens=0,
+            cache_read_tokens=1500,
+            output_tokens=150,
+            latency_ms=300.0,
+            estimated_cost_usd=0.004,
+        ),
+    ]
+
+    metrics = compute_metrics(rows)
+    assert metrics.decision_accuracy == 0.0
+    assert metrics.verbatim_citation_grounding_rate == pytest.approx(2 / 3, abs=1e-4)
+    assert metrics.escalation_recall == 0.0
+    assert metrics.unsupported_hallucination_rate == 0.5
+    assert metrics.prompt_cache_hit_rate == pytest.approx(2000 / 4000, abs=1e-4)
+    assert metrics.avg_latency_ms == 250.0
+    assert metrics.avg_cost_usd == pytest.approx(0.003, abs=1e-6)
+
+
+async def test_compare_runs_generates_markdown_diff_table(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    run_a_path = tmp_path / "v1.json"
+    run_b_path = tmp_path / "v2.json"
+
+    report_a, _ = await run_evaluation(
+        dataset_path=DEFAULT_DATASET_PATH,
+        mode="mock",
+        model="claude-haiku-5-5",
+        prompt_version="v1",
+        save_results=True,
+        output_path=run_a_path,
+    )
+    report_b, _ = await run_evaluation(
+        dataset_path=DEFAULT_DATASET_PATH,
+        mode="mock",
+        model="claude-sonnet-5-6",
+        prompt_version="v2",
+        save_results=True,
+        output_path=run_b_path,
+    )
+
+    table = format_comparison_markdown(report_a, report_b)
+    assert "claude-haiku-5-5 (v1)" in table
+    assert "claude-sonnet-5-6 (v2)" in table
+    assert "| Decision Accuracy |" in table
+    assert "| Avg Cost per Case ($) |" in table
+
+
+def test_live_mode_exits_cleanly_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    exit_code = run_evals_main(["--live", "--no-save"])
+    assert exit_code == 1

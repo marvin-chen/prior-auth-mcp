@@ -35,8 +35,8 @@ only-include = ["src"]
 "src" = ""
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src"]
+testpaths = ["tests", "evals"]
+pythonpath = ["src", "."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra -q --ignore-glob=.* --ignore=Desktop --ignore=Documents --ignore=Downloads"
@@ -67,7 +67,7 @@ select = [
 python_version = "3.11"
 strict = true
 mypy_path = "src"
-files = ["src", "tests"]
+files = ["src", "tests", "evals"]
 explicit_package_bases = true
 warn_return_any = true
 warn_unused_configs = true

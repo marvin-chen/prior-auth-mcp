@@ -52,8 +52,11 @@ This document defines the architecture, coding conventions, safety guardrails, a
 │   ├── test_mcp_server.py            # Unit tests for MCP server tools & policy gap engine
 │   └── test_agent_loop.py            # Mocked integration tests for agent loop, guardrails, and CLI
 └── evals/
-    ├── dataset.json                  # [Phase 3] 25-case synthetic golden evaluation dataset
-    └── test_evals.py                 # [Phase 3] Pytest evaluation harness & metrics summary
+    ├── __init__.py
+    ├── dataset.json                  # 25-case synthetic golden evaluation dataset (8/7/5/5)
+    ├── run_evals.py                  # Offline (--mock) & live (--live) eval runner + metrics
+    ├── compare_runs.py               # Markdown diff table generator for saved eval runs
+    └── test_evals.py                 # Pytest evaluation harness & metric unit tests
 ```
 
 ## 3. Component Boundaries
@@ -86,15 +89,15 @@ Run all commands via `uv` scoped to project directories:
 # Sync environment (creates/updates .venv)
 uv sync --dev
 
-# Run unit tests
-uv run pytest tests
+# Run full test & eval suite (offline, zero API key)
+uv run pytest
 
 # Lint & formatting check
-uv run ruff check src tests
-uv run ruff format --check src tests
+uv run ruff check src tests evals
+uv run ruff format --check src tests evals
 
 # Strict static type checking
-uv run mypy src tests
+uv run mypy src tests evals
 
 # Offline demo CLI (zero API key, zero spend; exercises real MCP stdio server)
 uv run python src/cli.py --sample approval --mock
@@ -104,10 +107,10 @@ uv run python src/cli.py --sample ambiguous --mock
 # Live CLI (requires ANTHROPIC_API_KEY in .env or environment)
 uv run python src/cli.py --sample approval
 uv run python src/cli.py --note data/samples/approval.txt --cpt 72148 --model claude-sonnet-5-6
-```
 
-For Phase 3 evaluations (once implemented):
-
-```bash
-uv run pytest evals/test_evals.py -s
+# 25-case evaluation harness (offline mock vs live benchmark)
+uv run python -m evals.run_evals --mock
+uv run python -m evals.run_evals --live --model claude-haiku-5-5 --prompt-version v1
+uv run python -m evals.run_evals --live --model claude-sonnet-5-6 --prompt-version v2
+uv run python -m evals.compare_runs evals/results/<run_a>.json evals/results/<run_b>.json
 ```
