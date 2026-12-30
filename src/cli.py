@@ -18,9 +18,12 @@ from rich.table import Table
 from rich.text import Text
 
 from agent.client import (
+    DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+    DEFAULT_FALLBACK_MODEL,
     DEFAULT_MAX_TURNS,
     PROJECT_ROOT,
     AgentRunResult,
+    CascadingPriorAuthAgent,
     MockAnthropicClient,
     PriorAuthAgent,
     resolve_model,
@@ -84,6 +87,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--mock",
         action="store_true",
         help="Run offline using a deterministic mocked Claude client against the real MCP server.",
+    )
+    parser.add_argument(
+        "--cascade",
+        action="store_true",
+        help="Enable Haiku->Sonnet cascade routing on escalations or low-confidence results.",
+    )
+    parser.add_argument(
+        "--fallback-model",
+        type=str,
+        default=DEFAULT_FALLBACK_MODEL,
+        help=f"Fallback Claude model for --cascade (default: {DEFAULT_FALLBACK_MODEL}).",
+    )
+    parser.add_argument(
+        "--cascade-confidence-threshold",
+        type=float,
+        default=DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        help=(
+            "Confidence threshold below which --cascade escalates to fallback model "
+            f"(default: {DEFAULT_CASCADE_CONFIDENCE_THRESHOLD})."
+        ),
     )
     parser.add_argument(
         "--json",
@@ -223,6 +246,11 @@ def render_run_result(
 
     # 4. Telemetry Footer
     tel = result.telemetry
+    cascade_note = (
+        f"\n[bold cyan]Cascade:[/bold cyan] Triggered ({result.cascade_reason})"
+        if result.cascaded
+        else ""
+    )
     footer = (
         f"Model: [bold]{tel.model}[/bold]  |  "
         f"Turns: [bold]{tel.turns}[/bold]  |  "
@@ -234,6 +262,7 @@ def render_run_result(
         f"[bold]{tel.output_tokens}[/bold]  |  "
         f"Latency: [bold]{tel.latency_ms:.0f} ms[/bold]  |  "
         f"Est. Cost: [bold]${tel.estimated_cost_usd:.6f}[/bold]"
+        f"{cascade_note}"
     )
     console.print(
         Panel(
@@ -300,11 +329,22 @@ def run_cli(argv: Sequence[str] | None = None, console: Console | None = None) -
 
     clinical_note = note_path.read_text(encoding="utf-8")
     resolved_model = resolve_model(args.model)
-    agent = PriorAuthAgent(
-        anthropic_client=MockAnthropicClient() if args.mock else None,
-        model=resolved_model,
-        max_turns=args.max_turns,
-    )
+    agent: PriorAuthAgent | CascadingPriorAuthAgent
+    if args.cascade:
+        agent = CascadingPriorAuthAgent(
+            primary_client=MockAnthropicClient() if args.mock else None,
+            fallback_client=MockAnthropicClient() if args.mock else None,
+            primary_model=resolved_model,
+            fallback_model=args.fallback_model,
+            confidence_threshold=args.cascade_confidence_threshold,
+            max_turns=args.max_turns,
+        )
+    else:
+        agent = PriorAuthAgent(
+            anthropic_client=MockAnthropicClient() if args.mock else None,
+            model=resolved_model,
+            max_turns=args.max_turns,
+        )
 
     result = asyncio.run(agent.evaluate(clinical_note=clinical_note, cpt_code=cpt_code))
     render_run_result(

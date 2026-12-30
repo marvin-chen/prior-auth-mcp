@@ -37,6 +37,8 @@ from agent.telemetry import (
 )
 
 DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_FALLBACK_MODEL = "claude-sonnet-5-6"
+DEFAULT_CASCADE_CONFIDENCE_THRESHOLD = 0.85
 DEFAULT_MAX_TURNS = 8
 DEFAULT_MAX_TOKENS = 2048
 SUBMIT_DECISION_TOOL_NAME = "submit_prior_auth_decision"
@@ -151,6 +153,8 @@ class AgentRunResult(StrictModel):
     ungrounded_quotes: list[str] = Field(default_factory=list)
     tool_trace_consistent: bool = True
     tool_trace_violations: list[str] = Field(default_factory=list)
+    cascaded: bool = False
+    cascade_reason: str | None = None
 
 
 def resolve_model(model: str | None = None) -> str:
@@ -677,6 +681,129 @@ class PriorAuthAgent:
             ungrounded_quotes=verification.ungrounded_quotes,
             tool_trace_consistent=consistency.consistent,
             tool_trace_violations=consistency.violations,
+        )
+
+
+def should_cascade(
+    result: AgentRunResult,
+    *,
+    confidence_threshold: float = DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+) -> tuple[bool, str | None]:
+    """Decide whether a primary-tier result should be re-evaluated by the fallback model."""
+    reasons: list[str] = []
+    if result.decision.status is DecisionStatus.ESCALATE_TO_CLINICIAN:
+        reasons.append("primary returned ESCALATE_TO_CLINICIAN")
+    if not result.citations_verified:
+        reasons.append("primary failed citation verification")
+    if not result.tool_trace_consistent:
+        reasons.append("primary failed tool-trace consistency check")
+    if result.decision.confidence < confidence_threshold:
+        reasons.append(
+            f"primary confidence {result.decision.confidence:.2f} < {confidence_threshold:.2f}"
+        )
+    if not reasons:
+        return False, None
+    return True, "; ".join(reasons)
+
+
+class CascadingPriorAuthAgent:
+    """Two-tier model cascade routing low-confidence or escalated cases from Haiku to Sonnet."""
+
+    def __init__(
+        self,
+        *,
+        primary_client: AnthropicClientLike | None = None,
+        fallback_client: AnthropicClientLike | None = None,
+        primary_model: str | None = None,
+        fallback_model: str = DEFAULT_FALLBACK_MODEL,
+        confidence_threshold: float = DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        max_turns: int = DEFAULT_MAX_TURNS,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        server_params: StdioServerParameters | None = None,
+    ) -> None:
+        if not 0.0 <= confidence_threshold <= 1.0:
+            msg = "confidence_threshold must be between 0.0 and 1.0."
+            raise ValueError(msg)
+        self._confidence_threshold = confidence_threshold
+        self._primary = PriorAuthAgent(
+            anthropic_client=primary_client,
+            model=primary_model,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
+            prompt_version=prompt_version,
+            server_params=server_params,
+        )
+        self._fallback = PriorAuthAgent(
+            anthropic_client=fallback_client,
+            model=fallback_model,
+            max_turns=max_turns,
+            max_tokens=max_tokens,
+            prompt_version=prompt_version,
+            server_params=server_params,
+        )
+
+    @property
+    def model(self) -> str:
+        """Composite model identifier for the cascade (`primary->fallback`)."""
+        return f"{self._primary.model}->{self._fallback.model}"
+
+    @property
+    def primary_model(self) -> str:
+        """Resolved primary-tier model identifier."""
+        return self._primary.model
+
+    @property
+    def fallback_model(self) -> str:
+        """Resolved fallback-tier model identifier."""
+        return self._fallback.model
+
+    @property
+    def prompt_version(self) -> str:
+        """Active system prompt version."""
+        return self._primary.prompt_version
+
+    async def evaluate(self, clinical_note: str, cpt_code: str) -> AgentRunResult:
+        """Run the primary tier first, falling back to the stronger model only when triggered."""
+        primary_result = await self._primary.evaluate(
+            clinical_note=clinical_note,
+            cpt_code=cpt_code,
+        )
+        trigger, reason = should_cascade(
+            primary_result,
+            confidence_threshold=self._confidence_threshold,
+        )
+        if not trigger:
+            return primary_result
+
+        fallback_result = await self._fallback.evaluate(
+            clinical_note=clinical_note,
+            cpt_code=cpt_code,
+        )
+        p_tel = primary_result.telemetry
+        f_tel = fallback_result.telemetry
+        combined_telemetry = RunTelemetry(
+            model=self.model,
+            turns=p_tel.turns + f_tel.turns,
+            tool_calls=p_tel.tool_calls + f_tel.tool_calls,
+            input_tokens=p_tel.input_tokens + f_tel.input_tokens,
+            cache_creation_tokens=p_tel.cache_creation_tokens + f_tel.cache_creation_tokens,
+            cache_read_tokens=p_tel.cache_read_tokens + f_tel.cache_read_tokens,
+            output_tokens=p_tel.output_tokens + f_tel.output_tokens,
+            latency_ms=round(p_tel.latency_ms + f_tel.latency_ms, 2),
+            estimated_cost_usd=round(p_tel.estimated_cost_usd + f_tel.estimated_cost_usd, 6),
+        )
+        return AgentRunResult(
+            decision=fallback_result.decision,
+            scrub_result=fallback_result.scrub_result,
+            tool_trace=[*primary_result.tool_trace, *fallback_result.tool_trace],
+            telemetry=combined_telemetry,
+            citations_verified=fallback_result.citations_verified,
+            ungrounded_quotes=fallback_result.ungrounded_quotes,
+            tool_trace_consistent=fallback_result.tool_trace_consistent,
+            tool_trace_violations=fallback_result.tool_trace_violations,
+            cascaded=True,
+            cascade_reason=reason,
         )
 
 

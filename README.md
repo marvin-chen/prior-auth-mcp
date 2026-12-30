@@ -84,6 +84,24 @@ Holding the model constant on the dev benchmark, `Haiku v1 → Haiku v2` improve
 
 Across model tiers, `Haiku v2` costs **$0.0110/case** vs. **$0.0289/case** for `Sonnet v2` on the dev set—a **~$0.018/case** delta (**~$0.45** across 25 cases). In real payer workflows, however, 3 minutes of clinician/nurse review time (**~$3–$5**) for a single extra unnecessary escalation costs **~7×–11×** the entire 25-case API delta. Consequently, **`Haiku v2`** is best suited for tier-1 pre-submission triage and instant drafting feedback, while **`Sonnet v2`** (or a **`Haiku → Sonnet` cascade** that re-evaluates Haiku escalations before hitting a human queue) is the stronger fit for payer-side review queues.
 
+### Model-Tier Cascade (`--cascade`)
+
+`CascadingPriorAuthAgent` ([src/agent/client.py](src/agent/client.py)) implements a two-tier router (`claude-haiku-5-5` → `claude-sonnet-5-6`):
+
+- **Fast Path:** Runs `Haiku v2` first; high-confidence `APPROVED`, `MISSING_DOCUMENTATION`, and `OUT_OF_SCOPE` decisions return immediately without calling Sonnet.
+- **Fallback Trigger:** Automatically re-evaluates on `Sonnet v2` whenever the primary tier returns `ESCALATE_TO_CLINICIAN`, fails `verify_citations()` or `verify_tool_trace_consistency()`, or falls below `--cascade-confidence-threshold` (default `0.85`).
+- **Combined Telemetry:** Aggregates turns, tool calls, prompt-cache tokens, latency, and exact per-tier USD costs across both models, and reports `Cascade Escalation Rate` in evaluation summaries.
+
+```bash
+# Single-note CLI with cascade (offline mock or live)
+uv run python src/cli.py --sample ambiguous --mock --cascade
+uv run python src/cli.py --sample approval --cascade
+
+# Benchmark cascade on dev or holdout set
+uv run python -m evals.run_evals --mock --cascade
+uv run python -m evals.run_evals --live --dataset evals/holdout.json --cascade --prompt-version v2
+```
+
 ### Failure Modes Caught & Fixed
 
 1. **Stitched / Non-Contiguous Verbatim Quotes (`PA-001`):** In `v1`, the model concatenated two separate lines with `"; "` inside a single `verbatim_quote`, triggering `verify_citations()` to downgrade a valid approval to `ESCALATE_TO_CLINICIAN` (97.4% citation grounding, 4.0% unsupported hallucination rate). Adding an explicit single-contiguous-substring rule in `v2` raised verbatim citation grounding from **97.4% → 100.0%** and cut unsupported hallucinations from **4.0% → 0.0%**.

@@ -18,6 +18,7 @@ from rich.console import Console
 from agent.client import (
     DEFAULT_MODEL,
     SUBMIT_DECISION_TOOL_NAME,
+    CascadingPriorAuthAgent,
     MockMessage,
     MockToolUseBlock,
     MockUsage,
@@ -648,3 +649,199 @@ def test_cli_live_mode_exits_cleanly_without_api_key(monkeypatch: pytest.MonkeyP
     assert exit_code == 1
     assert "ANTHROPIC_API_KEY is not set" in output
     assert "--mock" in output
+
+
+async def test_cascading_agent_skips_fallback_on_confident_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    note = "Routine office visit for seasonal rhinitis (CPT 99213)."
+
+    primary_client = ScriptedAnthropicClient(
+        [
+            MockMessage(
+                content=[
+                    MockToolUseBlock(
+                        id="p_1",
+                        name=SUBMIT_DECISION_TOOL_NAME,
+                        input={
+                            "status": "OUT_OF_SCOPE",
+                            "requested_cpt_code": "99213",
+                            "policy_id": None,
+                            "icd10_codes": [],
+                            "met_criteria": [],
+                            "missing_criteria": [],
+                            "escalation_reason": None,
+                            "refusal_reason": "No CMS policy configured for 99213.",
+                            "confidence": 0.99,
+                        },
+                    )
+                ],
+                usage=MockUsage(input_tokens=300, output_tokens=80),
+            )
+        ]
+    )
+    fallback_client = ScriptedAnthropicClient([])
+
+    agent = CascadingPriorAuthAgent(
+        primary_client=primary_client,
+        fallback_client=fallback_client,
+        primary_model="claude-haiku-5-5",
+        fallback_model="claude-sonnet-5-6",
+        confidence_threshold=0.85,
+    )
+    result = await agent.evaluate(clinical_note=note, cpt_code="99213")
+
+    assert result.cascaded is False
+    assert result.cascade_reason is None
+    assert result.decision.status is DecisionStatus.OUT_OF_SCOPE
+    assert result.telemetry.model == "claude-haiku-5-5"
+    assert len(primary_client.api.calls) == 1
+    assert len(fallback_client.api.calls) == 0
+
+
+async def test_cascading_agent_routes_escalation_to_fallback_and_aggregates_cost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    note = (
+        "Lumbar spine exam shows positive left straight-leg raise (M54.16).\n"
+        "Completed 8 weeks of physical therapy without relief."
+    )
+
+    # Primary (Haiku) conservatively escalates.
+    primary_client = ScriptedAnthropicClient(
+        [
+            MockMessage(
+                content=[
+                    MockToolUseBlock(
+                        id="p_esc",
+                        name=SUBMIT_DECISION_TOOL_NAME,
+                        input={
+                            "status": "ESCALATE_TO_CLINICIAN",
+                            "requested_cpt_code": "72148",
+                            "policy_id": "LCD-L34220",
+                            "icd10_codes": ["M54.16"],
+                            "met_criteria": [],
+                            "missing_criteria": [],
+                            "escalation_reason": "Uncertain conservative therapy phrasing.",
+                            "refusal_reason": None,
+                            "confidence": 0.45,
+                        },
+                    )
+                ],
+                usage=MockUsage(input_tokens=1000, output_tokens=200),
+            )
+        ]
+    )
+
+    # Fallback (Sonnet) runs full MCP tools and approves with verbatim quotes.
+    fallback_client = ScriptedAnthropicClient(
+        [
+            MockMessage(
+                content=[
+                    MockToolUseBlock(
+                        id="f_1",
+                        name="get_coverage_policy",
+                        input={"cpt_code": "72148"},
+                    ),
+                    MockToolUseBlock(
+                        id="f_2",
+                        name="check_documentation_gap",
+                        input={
+                            "policy_id": "LCD-L34220",
+                            "met_criteria_ids": [
+                                "LSPINE_CLINICAL_EXAM",
+                                "LSPINE_CONSERVATIVE_TX",
+                            ],
+                        },
+                    ),
+                ],
+                usage=MockUsage(input_tokens=1000, output_tokens=100),
+            ),
+            MockMessage(
+                content=[
+                    MockToolUseBlock(
+                        id="f_final",
+                        name=SUBMIT_DECISION_TOOL_NAME,
+                        input={
+                            "status": "APPROVED",
+                            "requested_cpt_code": "72148",
+                            "policy_id": "LCD-L34220",
+                            "icd10_codes": ["M54.16"],
+                            "met_criteria": [
+                                {
+                                    "criterion_id": "LSPINE_CLINICAL_EXAM",
+                                    "description": "Lumbar exam.",
+                                    "verbatim_quote": (
+                                        "Lumbar spine exam shows positive left "
+                                        "straight-leg raise (M54.16)."
+                                    ),
+                                },
+                                {
+                                    "criterion_id": "LSPINE_CONSERVATIVE_TX",
+                                    "description": ">= 6 weeks conservative therapy.",
+                                    "verbatim_quote": (
+                                        "Completed 8 weeks of physical therapy without relief."
+                                    ),
+                                },
+                            ],
+                            "missing_criteria": [],
+                            "escalation_reason": None,
+                            "refusal_reason": None,
+                            "confidence": 0.96,
+                        },
+                    )
+                ],
+                usage=MockUsage(input_tokens=1000, output_tokens=200),
+            ),
+        ]
+    )
+
+    agent = CascadingPriorAuthAgent(
+        primary_client=primary_client,
+        fallback_client=fallback_client,
+        primary_model="claude-haiku-5-5",
+        fallback_model="claude-sonnet-5-6",
+        confidence_threshold=0.85,
+    )
+    result = await agent.evaluate(clinical_note=note, cpt_code="72148")
+
+    assert result.cascaded is True
+    assert result.cascade_reason is not None
+    assert "ESCALATE_TO_CLINICIAN" in result.cascade_reason
+    assert result.decision.status is DecisionStatus.APPROVED
+    assert result.citations_verified is True
+    assert result.tool_trace_consistent is True
+    assert result.telemetry.model == "claude-haiku-5-5->claude-sonnet-5-6"
+    assert result.telemetry.turns == 3
+    assert result.telemetry.tool_calls == 2
+    assert result.telemetry.input_tokens == 3000
+    assert result.telemetry.output_tokens == 500
+    expected_cost = estimate_cost_usd(
+        "claude-haiku-5-5",
+        input_tokens=1000,
+        cache_creation_tokens=0,
+        cache_read_tokens=0,
+        output_tokens=200,
+    ) + estimate_cost_usd(
+        "claude-sonnet-5-6",
+        input_tokens=2000,
+        cache_creation_tokens=0,
+        cache_read_tokens=0,
+        output_tokens=300,
+    )
+    assert result.telemetry.estimated_cost_usd == pytest.approx(expected_cost, abs=1e-6)
+
+
+def test_cli_mock_cascade_runs_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    buffer = StringIO()
+    console = Console(file=buffer, force_terminal=False, width=120)
+
+    exit_code = run_cli(["--sample", "ambiguous", "--mock", "--cascade"], console=console)
+    output = buffer.getvalue()
+
+    assert exit_code == 0
+    assert "ESCALATE_TO_CLINICIAN" in output
+    assert "Cascade:" in output

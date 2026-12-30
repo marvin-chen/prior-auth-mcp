@@ -18,11 +18,14 @@ from dotenv import load_dotenv
 from pydantic import Field, TypeAdapter
 
 from agent.client import (
+    DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+    DEFAULT_FALLBACK_MODEL,
     DEFAULT_PROMPT_VERSION,
     PROJECT_ROOT,
     PROMPT_VERSIONS,
     SUBMIT_DECISION_TOOL_NAME,
     AgentRunResult,
+    CascadingPriorAuthAgent,
     MockMessage,
     MockToolUseBlock,
     MockUsage,
@@ -77,6 +80,7 @@ class EvalCaseResult(StrictModel):
     cited_quotes_grounded: int = Field(ge=0)
     ungrounded_quotes: list[str] = Field(default_factory=list)
     tool_trace_violations: list[str] = Field(default_factory=list)
+    cascaded: bool = False
     fabricated_policy: bool = False
     has_unsupported_hallucination: bool = False
     policy_id: str | None = None
@@ -111,6 +115,7 @@ class EvalMetrics(StrictModel):
     escalation_recall: float = Field(ge=0.0, le=1.0)
     unsupported_hallucination_rate: float = Field(ge=0.0, le=1.0)
     prompt_cache_hit_rate: float = Field(ge=0.0, le=1.0)
+    cascade_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     avg_latency_ms: float = Field(ge=0.0)
     avg_cost_usd: float = Field(ge=0.0)
     total_cost_usd: float = Field(ge=0.0)
@@ -187,6 +192,7 @@ def score_case_result(
         cited_quotes_grounded=grounded_count,
         ungrounded_quotes=ungrounded,
         tool_trace_violations=list(run_result.tool_trace_violations),
+        cascaded=run_result.cascaded,
         fabricated_policy=fabricated_policy,
         has_unsupported_hallucination=has_hallucination,
         policy_id=decision.policy_id,
@@ -249,6 +255,7 @@ def compute_metrics(results: Sequence[EvalCaseResult]) -> EvalMetrics:
     total_cache_read = sum(r.cache_read_tokens for r in results)
     prompt_denom = total_input + total_cache_create + total_cache_read
     cache_hit_rate = total_cache_read / prompt_denom if prompt_denom > 0 else 0.0
+    cascade_rate = sum(1 for r in results if r.cascaded) / total
 
     avg_latency = sum(r.latency_ms for r in results) / total
     total_cost = sum(r.estimated_cost_usd for r in results)
@@ -283,6 +290,7 @@ def compute_metrics(results: Sequence[EvalCaseResult]) -> EvalMetrics:
         escalation_recall=round(escalation_recall, 4),
         unsupported_hallucination_rate=round(hallucination_rate, 4),
         prompt_cache_hit_rate=round(cache_hit_rate, 4),
+        cascade_rate=round(cascade_rate, 4),
         avg_latency_ms=round(avg_latency, 2),
         avg_cost_usd=round(avg_cost, 6),
         total_cost_usd=round(total_cost, 6),
@@ -305,15 +313,21 @@ def format_markdown_summary(report: EvalRunReport) -> str:
         f"| Escalation Recall | {m.escalation_recall * 100:.1f}% |",
         f"| Unsupported Hallucination Rate | {m.unsupported_hallucination_rate * 100:.1f}% |",
         f"| Prompt Cache Hit Rate | {m.prompt_cache_hit_rate * 100:.1f}% |",
-        f"| Avg Latency (ms) | {m.avg_latency_ms:.1f} ms |",
-        f"| Avg Cost per Case ($) | ${m.avg_cost_usd:.6f} |",
-        f"| Total Cost ($) | ${m.total_cost_usd:.6f} |",
-        "",
-        "### Per-Bucket Breakdown",
-        "",
-        "| Bucket | Correct / Total | Accuracy |",
-        "| --- | ---: | ---: |",
     ]
+    if m.cascade_rate > 0.0 or "->" in report.model:
+        lines.append(f"| Cascade Escalation Rate | {m.cascade_rate * 100:.1f}% |")
+    lines.extend(
+        [
+            f"| Avg Latency (ms) | {m.avg_latency_ms:.1f} ms |",
+            f"| Avg Cost per Case ($) | ${m.avg_cost_usd:.6f} |",
+            f"| Total Cost ($) | ${m.total_cost_usd:.6f} |",
+            "",
+            "### Per-Bucket Breakdown",
+            "",
+            "| Bucket | Correct / Total | Accuracy |",
+            "| --- | ---: | ---: |",
+        ]
+    )
     for b in m.by_bucket:
         lines.append(f"| `{b.bucket}` | {b.correct} / {b.total} | {b.accuracy * 100:.1f}% |")
 
@@ -689,6 +703,9 @@ async def run_evaluation(
     mode: Literal["mock", "live"] = "mock",
     model: str | None = None,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    cascade: bool = False,
+    fallback_model: str = DEFAULT_FALLBACK_MODEL,
+    cascade_confidence_threshold: float = DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
     concurrency: int = 1,
     save_results: bool = True,
     output_path: Path | None = None,
@@ -701,18 +718,36 @@ async def run_evaluation(
     cases = load_dataset(dataset_path)
     store = PolicyStore()
     resolved_model = resolve_model(model)
+    report_model = f"{resolved_model}->{fallback_model}" if cascade else resolved_model
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _eval_one(index: int, case: EvalCase) -> EvalCaseResult:
         async with semaphore:
-            mock_client = (
-                EvalMockAnthropicClient(warm_cache=(index > 0)) if mode == "mock" else None
-            )
-            agent = PriorAuthAgent(
-                anthropic_client=mock_client,
-                model=resolved_model,
-                prompt_version=prompt_version,
-            )
+            agent: PriorAuthAgent | CascadingPriorAuthAgent
+            if cascade:
+                primary_mock = (
+                    EvalMockAnthropicClient(warm_cache=(index > 0)) if mode == "mock" else None
+                )
+                fallback_mock = (
+                    EvalMockAnthropicClient(warm_cache=(index > 0)) if mode == "mock" else None
+                )
+                agent = CascadingPriorAuthAgent(
+                    primary_client=primary_mock,
+                    fallback_client=fallback_mock,
+                    primary_model=resolved_model,
+                    fallback_model=fallback_model,
+                    confidence_threshold=cascade_confidence_threshold,
+                    prompt_version=prompt_version,
+                )
+            else:
+                mock_client = (
+                    EvalMockAnthropicClient(warm_cache=(index > 0)) if mode == "mock" else None
+                )
+                agent = PriorAuthAgent(
+                    anthropic_client=mock_client,
+                    model=resolved_model,
+                    prompt_version=prompt_version,
+                )
             run_result = await agent.evaluate(
                 clinical_note=case.clinical_note,
                 cpt_code=case.cpt_code,
@@ -729,7 +764,7 @@ async def run_evaluation(
 
     now = datetime.now(UTC)
     timestamp_slug = now.strftime("%Y%m%dT%H%M%SZ")
-    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "-", resolved_model)
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "-", report_model)
     dataset_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", dataset_path.stem)
     dataset_suffix = f"_{dataset_stem}" if dataset_stem and dataset_stem != "dataset" else ""
     run_id = f"{timestamp_slug}_{safe_model}_{prompt_version}{dataset_suffix}"
@@ -738,7 +773,7 @@ async def run_evaluation(
         run_id=run_id,
         timestamp_utc=now.isoformat(),
         mode=mode,
-        model=resolved_model,
+        model=report_model,
         prompt_version=prompt_version,
         dataset_path=str(dataset_path),
         metrics=compute_metrics(results),
@@ -783,6 +818,26 @@ def build_parser() -> argparse.ArgumentParser:
         choices=sorted(PROMPT_VERSIONS.keys()),
         default=DEFAULT_PROMPT_VERSION,
         help=f"System prompt version to benchmark (default: {DEFAULT_PROMPT_VERSION}).",
+    )
+    parser.add_argument(
+        "--cascade",
+        action="store_true",
+        help="Enable Haiku->Sonnet cascade routing on escalations or low-confidence cases.",
+    )
+    parser.add_argument(
+        "--fallback-model",
+        type=str,
+        default=DEFAULT_FALLBACK_MODEL,
+        help=f"Fallback model for --cascade (default: {DEFAULT_FALLBACK_MODEL}).",
+    )
+    parser.add_argument(
+        "--cascade-confidence-threshold",
+        type=float,
+        default=DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+        help=(
+            "Confidence threshold below which --cascade falls back to the stronger model "
+            f"(default: {DEFAULT_CASCADE_CONFIDENCE_THRESHOLD})."
+        ),
     )
     parser.add_argument(
         "--dataset",
@@ -831,6 +886,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode=mode,
             model=args.model,
             prompt_version=args.prompt_version,
+            cascade=args.cascade,
+            fallback_model=args.fallback_model,
+            cascade_confidence_threshold=args.cascade_confidence_threshold,
             concurrency=args.concurrency,
             save_results=not args.no_save,
             output_path=args.output,

@@ -184,3 +184,25 @@ def test_live_mode_exits_cleanly_without_api_key(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     exit_code = run_evals_main(["--live", "--no-save"])
     assert exit_code == 1
+
+
+async def test_mock_cascade_eval_tracks_cascade_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    report, saved = await run_evaluation(
+        dataset_path=DEFAULT_DATASET_PATH,
+        mode="mock",
+        model="claude-haiku-5-5",
+        prompt_version="v2",
+        cascade=True,
+        fallback_model="claude-sonnet-5-6",
+        save_results=False,
+    )
+    assert saved is None
+    assert report.model == "claude-haiku-5-5->claude-sonnet-5-6"
+    assert report.metrics.decision_accuracy == 1.0
+    # All 6 escalation cases in dataset.json trigger cascade routing
+    assert report.metrics.cascade_rate == pytest.approx(6 / 25, abs=1e-4)
+    summary_md = format_markdown_summary(report)
+    assert "Cascade Escalation Rate" in summary_md
