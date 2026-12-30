@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import re
+import statistics
 import sys
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
@@ -133,6 +134,50 @@ class EvalRunReport(StrictModel):
     dataset_path: str
     metrics: EvalMetrics
     results: list[EvalCaseResult] = Field(default_factory=list)
+
+
+class CaseConsistencySummary(StrictModel):
+    """Per-case decision stability across `k` repeated evaluation runs."""
+
+    case_id: str
+    bucket: EvalBucket
+    expected_status: DecisionStatus
+    actual_statuses: list[DecisionStatus] = Field(default_factory=list)
+    pass_count: int = Field(ge=0)
+    total_runs: int = Field(ge=1)
+    all_correct: bool
+    any_correct: bool
+    flipped: bool
+
+
+class MultiRunMetrics(StrictModel):
+    """Aggregate stochasticity and consistency metrics across `k` repeated runs."""
+
+    runs: int = Field(ge=1)
+    total_cases: int = Field(ge=0)
+    mean_decision_accuracy: float = Field(ge=0.0, le=1.0)
+    std_decision_accuracy: float = Field(ge=0.0)
+    pass_all_k_rate: float = Field(ge=0.0, le=1.0)
+    pass_any_k_rate: float = Field(ge=0.0, le=1.0)
+    decision_flip_rate: float = Field(ge=0.0, le=1.0)
+    mean_escalation_recall: float = Field(ge=0.0, le=1.0)
+    mean_hallucination_rate: float = Field(ge=0.0, le=1.0)
+    total_cost_usd: float = Field(ge=0.0)
+    per_case: list[CaseConsistencySummary] = Field(default_factory=list)
+
+
+class MultiRunEvalReport(StrictModel):
+    """Serializable multi-run (`--runs k`) consistency benchmark report."""
+
+    run_id: str
+    timestamp_utc: str
+    mode: Literal["mock", "live"]
+    model: str
+    prompt_version: str
+    dataset_path: str
+    runs: int = Field(ge=1)
+    metrics: MultiRunMetrics
+    run_reports: list[EvalRunReport] = Field(default_factory=list)
 
 
 _EVAL_CASE_LIST_ADAPTER: TypeAdapter[list[EvalCase]] = TypeAdapter(list[EvalCase])
@@ -338,6 +383,102 @@ def format_markdown_summary(report: EvalRunReport) -> str:
             lines.append(
                 f"- `{f.case_id}` ({f.bucket}, CPT `{f.cpt_code}`): "
                 f"expected `{f.expected_status.value}`, got `{f.actual_status.value}`"
+            )
+    return "\n".join(lines)
+
+
+def compute_multi_run_metrics(run_reports: Sequence[EvalRunReport]) -> MultiRunMetrics:
+    """Compute `pass^k`, `pass@k`, accuracy mean/std, and decision flip rate across `k` runs."""
+    k = len(run_reports)
+    if k == 0:
+        msg = "run_reports must contain at least one EvalRunReport."
+        raise ValueError(msg)
+
+    accuracies = [r.metrics.decision_accuracy for r in run_reports]
+    mean_acc = statistics.fmean(accuracies)
+    std_acc = statistics.pstdev(accuracies) if k > 1 else 0.0
+    mean_esc = statistics.fmean(r.metrics.escalation_recall for r in run_reports)
+    mean_hall = statistics.fmean(r.metrics.unsupported_hallucination_rate for r in run_reports)
+    total_cost = sum(r.metrics.total_cost_usd for r in run_reports)
+
+    by_case: dict[str, list[EvalCaseResult]] = {}
+    case_order: list[str] = []
+    for report in run_reports:
+        for res in report.results:
+            if res.case_id not in by_case:
+                by_case[res.case_id] = []
+                case_order.append(res.case_id)
+            by_case[res.case_id].append(res)
+
+    per_case: list[CaseConsistencySummary] = []
+    for case_id in case_order:
+        entries = by_case[case_id]
+        first = entries[0]
+        statuses = [e.actual_status for e in entries]
+        pass_count = sum(1 for e in entries if e.status_match)
+        per_case.append(
+            CaseConsistencySummary(
+                case_id=case_id,
+                bucket=first.bucket,
+                expected_status=first.expected_status,
+                actual_statuses=statuses,
+                pass_count=pass_count,
+                total_runs=len(entries),
+                all_correct=(pass_count == len(entries)),
+                any_correct=(pass_count > 0),
+                flipped=(len(set(statuses)) > 1),
+            )
+        )
+
+    total_cases = len(per_case)
+    pass_all_k = sum(1 for c in per_case if c.all_correct) / total_cases if total_cases > 0 else 1.0
+    pass_any_k = sum(1 for c in per_case if c.any_correct) / total_cases if total_cases > 0 else 1.0
+    flip_rate = sum(1 for c in per_case if c.flipped) / total_cases if total_cases > 0 else 0.0
+
+    return MultiRunMetrics(
+        runs=k,
+        total_cases=total_cases,
+        mean_decision_accuracy=round(mean_acc, 4),
+        std_decision_accuracy=round(std_acc, 4),
+        pass_all_k_rate=round(pass_all_k, 4),
+        pass_any_k_rate=round(pass_any_k, 4),
+        decision_flip_rate=round(flip_rate, 4),
+        mean_escalation_recall=round(mean_esc, 4),
+        mean_hallucination_rate=round(mean_hall, 4),
+        total_cost_usd=round(total_cost, 6),
+        per_case=per_case,
+    )
+
+
+def format_multi_run_markdown(report: MultiRunEvalReport) -> str:
+    """Render a Markdown summary table for a multi-run (`--runs k`) consistency evaluation."""
+    m = report.metrics
+    k = m.runs
+    lines: list[str] = [
+        f"## Multi-Run Consistency Summary — `{report.model}` "
+        f"({report.prompt_version}, {report.mode}, k={k})",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Cases Evaluated | {m.total_cases} (x {k} runs) |",
+        f"| Mean Decision Accuracy | {m.mean_decision_accuracy * 100:.1f}% "
+        f"(± {m.std_decision_accuracy * 100:.1f} pp) |",
+        f"| pass^{k} (All {k} Runs Correct) | {m.pass_all_k_rate * 100:.1f}% |",
+        f"| pass@{k} (At Least 1 Run Correct) | {m.pass_any_k_rate * 100:.1f}% |",
+        f"| Decision Flip Rate | {m.decision_flip_rate * 100:.1f}% |",
+        f"| Mean Escalation Recall | {m.mean_escalation_recall * 100:.1f}% |",
+        f"| Mean Unsupported Hallucination Rate | {m.mean_hallucination_rate * 100:.1f}% |",
+        f"| Total Cost Across {k} Runs ($) | ${m.total_cost_usd:.6f} |",
+    ]
+
+    unstable = [c for c in m.per_case if c.flipped or not c.all_correct]
+    if unstable:
+        lines.extend(["", "### Unstable or Missed Cases", ""])
+        for c in unstable:
+            seq = ", ".join(s.value for s in c.actual_statuses)
+            lines.append(
+                f"- `{c.case_id}` ({c.bucket}): expected `{c.expected_status.value}`, "
+                f"runs=[{seq}] ({c.pass_count}/{c.total_runs} passed)"
             )
     return "\n".join(lines)
 
@@ -790,6 +931,70 @@ async def run_evaluation(
     return report, saved_path
 
 
+async def run_multi_evaluation(
+    *,
+    dataset_path: Path = DEFAULT_DATASET_PATH,
+    mode: Literal["mock", "live"] = "mock",
+    model: str | None = None,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+    cascade: bool = False,
+    fallback_model: str = DEFAULT_FALLBACK_MODEL,
+    cascade_confidence_threshold: float = DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
+    runs: int = 3,
+    concurrency: int = 1,
+    save_results: bool = True,
+    output_path: Path | None = None,
+) -> tuple[MultiRunEvalReport, Path | None]:
+    """Execute `runs` repeated evaluations and compute `pass^k`, `pass@k`, and flip rate."""
+    if runs < 1:
+        msg = "runs must be >= 1."
+        raise ValueError(msg)
+
+    run_reports: list[EvalRunReport] = []
+    for _ in range(runs):
+        single_report, _ = await run_evaluation(
+            dataset_path=dataset_path,
+            mode=mode,
+            model=model,
+            prompt_version=prompt_version,
+            cascade=cascade,
+            fallback_model=fallback_model,
+            cascade_confidence_threshold=cascade_confidence_threshold,
+            concurrency=concurrency,
+            save_results=False,
+        )
+        run_reports.append(single_report)
+
+    now = datetime.now(UTC)
+    timestamp_slug = now.strftime("%Y%m%dT%H%M%SZ")
+    report_model = run_reports[0].model
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "-", report_model)
+    dataset_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", dataset_path.stem)
+    dataset_suffix = f"_{dataset_stem}" if dataset_stem and dataset_stem != "dataset" else ""
+    run_id = f"{timestamp_slug}_{safe_model}_{prompt_version}{dataset_suffix}_runs{runs}"
+
+    multi_report = MultiRunEvalReport(
+        run_id=run_id,
+        timestamp_utc=now.isoformat(),
+        mode=mode,
+        model=report_model,
+        prompt_version=prompt_version,
+        dataset_path=str(dataset_path),
+        runs=runs,
+        metrics=compute_multi_run_metrics(run_reports),
+        run_reports=run_reports,
+    )
+
+    saved_path: Path | None = None
+    if save_results:
+        target = output_path or (DEFAULT_RESULTS_DIR / f"{run_id}.json")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(multi_report.model_dump_json(indent=2), encoding="utf-8")
+        saved_path = target
+
+    return multi_report, saved_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI parser for `python -m evals.run_evals`."""
     parser = argparse.ArgumentParser(
@@ -852,6 +1057,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max concurrent cases (default: 1 to maximize prompt cache reuse).",
     )
     parser.add_argument(
+        "--runs",
+        type=int,
+        default=1,
+        help="Number of repeated runs for pass^k / flip-rate consistency evaluation (default: 1).",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -880,21 +1091,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    report, saved_path = asyncio.run(
-        run_evaluation(
-            dataset_path=args.dataset,
-            mode=mode,
-            model=args.model,
-            prompt_version=args.prompt_version,
-            cascade=args.cascade,
-            fallback_model=args.fallback_model,
-            cascade_confidence_threshold=args.cascade_confidence_threshold,
-            concurrency=args.concurrency,
-            save_results=not args.no_save,
-            output_path=args.output,
+    if args.runs > 1:
+        multi_report, saved_path = asyncio.run(
+            run_multi_evaluation(
+                dataset_path=args.dataset,
+                mode=mode,
+                model=args.model,
+                prompt_version=args.prompt_version,
+                cascade=args.cascade,
+                fallback_model=args.fallback_model,
+                cascade_confidence_threshold=args.cascade_confidence_threshold,
+                runs=args.runs,
+                concurrency=args.concurrency,
+                save_results=not args.no_save,
+                output_path=args.output,
+            )
         )
-    )
-    print(format_markdown_summary(report))
+        print(format_multi_run_markdown(multi_report))
+    else:
+        report, saved_path = asyncio.run(
+            run_evaluation(
+                dataset_path=args.dataset,
+                mode=mode,
+                model=args.model,
+                prompt_version=args.prompt_version,
+                cascade=args.cascade,
+                fallback_model=args.fallback_model,
+                cascade_confidence_threshold=args.cascade_confidence_threshold,
+                concurrency=args.concurrency,
+                save_results=not args.no_save,
+                output_path=args.output,
+            )
+        )
+        print(format_markdown_summary(report))
     if saved_path is not None:
         print(f"\nSaved results JSON: {saved_path}")
     return 0

@@ -9,7 +9,7 @@ A clinical prior-authorization and CMS coverage verification backend built with 
 - **100.0% decision accuracy** on `claude-sonnet-5-6 (v2)` across both the 25-case dev set and the **12-case frozen holdout set** (`claude-haiku-5-5 (v2)`: **96.0%** dev / **91.7%** holdout at ~$0.011/case)
 - **0.0% unsupported hallucination rate** and **100.0% verbatim citation grounding** enforced by deterministic post-flight verifiers (`verify_citations()` + `verify_tool_trace_consistency()`)
 - **62.9% input-token cost savings** (**70.2%** prompt cache hit rate on `Haiku v2`; **62.1%** input-token savings on `Sonnet v2`) via Anthropic ephemeral prompt caching
-- **Zero-PHI outbound dispatch** via pre-flight redaction (`scrub_phi()`), with **40/40** offline mocked tests passing in GitHub Actions CI (`pytest`, `ruff`, `mypy --strict`)
+- **Zero-PHI outbound dispatch** via pre-flight redaction (`scrub_phi()`), with **46/46** offline mocked tests passing in GitHub Actions CI (`pytest`, `ruff`, `mypy --strict`)
 
 ## Architecture
 
@@ -100,6 +100,20 @@ uv run python src/cli.py --sample approval --cascade
 # Benchmark cascade on dev or holdout set
 uv run python -m evals.run_evals --mock --cascade
 uv run python -m evals.run_evals --live --dataset evals/holdout.json --cascade --prompt-version v2
+```
+
+### Multi-Run Consistency (`--runs` / `pass^k`)
+
+Because LLM tool-use trajectories are stochastic, `evals/run_evals.py` supports repeated evaluation runs (`--runs k`) to measure run-to-run stability rather than relying on a single pass:
+
+- **`Mean Accuracy ± Std`**: Average decision accuracy and population standard deviation across `k` independent runs.
+- **`pass^k` (All `k` Correct)** vs. **`pass@k` (At Least 1 Correct)**: Separates reliably solved cases from intermittent passes.
+- **`Decision Flip Rate`**: Percentage of cases whose `actual_status` changed across runs, with unstable cases listed explicitly in the report.
+
+```bash
+# Measure pass^3 stability and flip rate (offline mock or live holdout)
+uv run python -m evals.run_evals --mock --dataset evals/holdout.json --runs 3
+uv run python -m evals.run_evals --live --dataset evals/holdout.json --model claude-sonnet-5-6 --prompt-version v2 --runs 3
 ```
 
 ### Failure Modes Caught & Fixed

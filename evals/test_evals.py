@@ -12,10 +12,15 @@ from evals.compare_runs import format_comparison_markdown, load_report
 from evals.run_evals import (
     DEFAULT_DATASET_PATH,
     EvalCaseResult,
+    EvalRunReport,
+    MultiRunEvalReport,
     compute_metrics,
+    compute_multi_run_metrics,
     format_markdown_summary,
+    format_multi_run_markdown,
     load_dataset,
     run_evaluation,
+    run_multi_evaluation,
 )
 from evals.run_evals import main as run_evals_main
 from mcp_server.store import PolicyStore
@@ -206,3 +211,143 @@ async def test_mock_cascade_eval_tracks_cascade_rate(
     assert report.metrics.cascade_rate == pytest.approx(6 / 25, abs=1e-4)
     summary_md = format_markdown_summary(report)
     assert "Cascade Escalation Rate" in summary_md
+
+
+def _make_case_result(
+    case_id: str,
+    expected: DecisionStatus,
+    actual: DecisionStatus,
+    *,
+    cost: float = 0.01,
+) -> EvalCaseResult:
+    return EvalCaseResult(
+        case_id=case_id,
+        bucket="clear_approval",
+        cpt_code="72148",
+        expected_status=expected,
+        actual_status=actual,
+        status_match=(expected is actual),
+        missing_criteria_match=True,
+        must_escalate=False,
+        escalated=(actual is DecisionStatus.ESCALATE_TO_CLINICIAN),
+        escalation_tool_called=False,
+        cited_quotes_total=1,
+        cited_quotes_grounded=1,
+        turns=2,
+        tool_calls=2,
+        input_tokens=500,
+        cache_creation_tokens=0,
+        cache_read_tokens=1000,
+        output_tokens=120,
+        latency_ms=250.0,
+        estimated_cost_usd=cost,
+    )
+
+
+def test_compute_multi_run_metrics_tracks_pass_k_and_flips() -> None:
+    def _report(idx: int, rows: list[EvalCaseResult]) -> EvalRunReport:
+        return EvalRunReport(
+            run_id=f"run_{idx}",
+            timestamp_utc="2026-12-30T00:00:00+00:00",
+            mode="mock",
+            model="claude-sonnet-5-6",
+            prompt_version="v2",
+            dataset_path="evals/holdout.json",
+            metrics=compute_metrics(rows),
+            results=rows,
+        )
+
+    # C-1: passes all 3 runs; C-2: flips once (2/3 pass); C-3: fails all 3 runs consistently.
+    reports = [
+        _report(
+            1,
+            [
+                _make_case_result("C-1", DecisionStatus.APPROVED, DecisionStatus.APPROVED),
+                _make_case_result("C-2", DecisionStatus.APPROVED, DecisionStatus.APPROVED),
+                _make_case_result(
+                    "C-3", DecisionStatus.APPROVED, DecisionStatus.MISSING_DOCUMENTATION
+                ),
+            ],
+        ),
+        _report(
+            2,
+            [
+                _make_case_result("C-1", DecisionStatus.APPROVED, DecisionStatus.APPROVED),
+                _make_case_result(
+                    "C-2", DecisionStatus.APPROVED, DecisionStatus.ESCALATE_TO_CLINICIAN
+                ),
+                _make_case_result(
+                    "C-3", DecisionStatus.APPROVED, DecisionStatus.MISSING_DOCUMENTATION
+                ),
+            ],
+        ),
+        _report(
+            3,
+            [
+                _make_case_result("C-1", DecisionStatus.APPROVED, DecisionStatus.APPROVED),
+                _make_case_result("C-2", DecisionStatus.APPROVED, DecisionStatus.APPROVED),
+                _make_case_result(
+                    "C-3", DecisionStatus.APPROVED, DecisionStatus.MISSING_DOCUMENTATION
+                ),
+            ],
+        ),
+    ]
+
+    metrics = compute_multi_run_metrics(reports)
+    assert metrics.runs == 3
+    assert metrics.total_cases == 3
+    assert metrics.pass_all_k_rate == pytest.approx(1 / 3, abs=1e-4)
+    assert metrics.pass_any_k_rate == pytest.approx(2 / 3, abs=1e-4)
+    assert metrics.decision_flip_rate == pytest.approx(1 / 3, abs=1e-4)
+    assert metrics.mean_decision_accuracy == pytest.approx(5 / 9, abs=1e-3)
+    assert metrics.std_decision_accuracy > 0.0
+    assert metrics.total_cost_usd == pytest.approx(0.09, abs=1e-6)
+
+    multi_report = MultiRunEvalReport(
+        run_id="multi_test",
+        timestamp_utc="2026-12-30T00:00:00+00:00",
+        mode="mock",
+        model="claude-sonnet-5-6",
+        prompt_version="v2",
+        dataset_path="evals/holdout.json",
+        runs=3,
+        metrics=metrics,
+        run_reports=reports,
+    )
+    md = format_multi_run_markdown(multi_report)
+    assert "pass^3 (All 3 Runs Correct) | 33.3%" in md
+    assert "Decision Flip Rate | 33.3%" in md
+    assert "`C-2`" in md
+
+
+async def test_run_multi_evaluation_runs_offline_and_saves_report(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # Use a 2-case slice of dataset.json so the offline integration test runs fast.
+    mini_dataset = tmp_path / "mini.json"
+    cases = load_dataset(DEFAULT_DATASET_PATH)[:2]
+    mini_dataset.write_text(
+        "[" + ",".join(c.model_dump_json() for c in cases) + "]",
+        encoding="utf-8",
+    )
+    output_file = tmp_path / "multi_run.json"
+
+    multi_report, saved = await run_multi_evaluation(
+        dataset_path=mini_dataset,
+        mode="mock",
+        model="claude-haiku-5-5",
+        prompt_version="v2",
+        runs=2,
+        save_results=True,
+        output_path=output_file,
+    )
+
+    assert saved == output_file
+    assert output_file.is_file()
+    reloaded = MultiRunEvalReport.model_validate_json(output_file.read_text(encoding="utf-8"))
+    assert reloaded.run_id == multi_report.run_id
+    assert reloaded.runs == 2
+    assert reloaded.metrics.pass_all_k_rate == 1.0
+    assert reloaded.metrics.decision_flip_rate == 0.0
